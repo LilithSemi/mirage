@@ -81,6 +81,7 @@ pub const Settings = @import("mirage-device/Settings.zig");
 pub const Glacier = @import("mirage-device/Glacier.zig");
 pub const FwCfg = @import("mirage-device/FwCfg.zig");
 pub const NorFlash = @import("mirage-device/NorFlash.zig");
+pub const Store = @import("mirage-device/Store.zig");
 pub const virtio = struct {
     pub const Queue = @import("mirage-device/virtio/Queue.zig");
     pub const Mmio = @import("mirage-device/virtio/Mmio.zig");
@@ -104,6 +105,7 @@ test {
     _ = Glacier.Core;
     _ = FwCfg;
     _ = NorFlash;
+    _ = Store;
     _ = virtio.Queue;
     _ = virtio.Mmio;
     _ = virtio.Block;
