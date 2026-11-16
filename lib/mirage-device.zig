@@ -83,6 +83,7 @@ pub const FwCfg = @import("mirage-device/FwCfg.zig");
 pub const NorFlash = @import("mirage-device/NorFlash.zig");
 pub const Store = @import("mirage-device/Store.zig");
 pub const Clint = @import("mirage-device/Clint.zig");
+pub const Plic = @import("mirage-device/Plic.zig");
 pub const virtio = struct {
     pub const Queue = @import("mirage-device/virtio/Queue.zig");
     pub const Mmio = @import("mirage-device/virtio/Mmio.zig");
@@ -108,6 +109,7 @@ test {
     _ = NorFlash;
     _ = Store;
     _ = Clint;
+    _ = Plic;
     _ = virtio.Queue;
     _ = virtio.Mmio;
     _ = virtio.Block;
