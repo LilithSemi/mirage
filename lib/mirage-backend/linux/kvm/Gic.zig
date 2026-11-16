@@ -476,7 +476,7 @@ test "a guest still reaches the serial port with an interrupt controller present
     var devices = [_]@import("mirage-device").Device{serial.device(0x0900_0000)};
     var bus: @import("mirage-device").Bus = .{ .devices = &devices };
 
-    try hv.setRegister(id, .pc, ram);
+    try hv.setRegister(id, .{ .arm64 = .pc }, ram);
     switch (try hv.run(id)) {
         .mmio_write => |w| bus.write(w.gpa, w.size, w.value),
         else => return error.TestUnexpectedResult,

@@ -41,9 +41,9 @@ const launch_register = 0;
 fn sayWhereItWas(say: *std.Io.Writer, hv: backend.Backend, id: backend.Backend.VcpuId) !void {
     if (@import("builtin").cpu.arch != .aarch64) return;
 
-    const pc = hv.getRegister(id, .pc) catch return;
-    const esr = hv.getRegister(id, .esr) catch return;
-    const far = hv.getRegister(id, .far) catch return;
+    const pc = hv.getRegister(id, .{ .arm64 = .pc }) catch return;
+    const esr = hv.getRegister(id, .{ .arm64 = .esr }) catch return;
+    const far = hv.getRegister(id, .{ .arm64 = .far }) catch return;
     if (esr == 0) {
         try say.print("cpu 0 was at {x}, having taken no exception\n", .{pc});
         return;

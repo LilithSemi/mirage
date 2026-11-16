@@ -86,7 +86,7 @@ pub fn main() void {
         say("cannot add a vcpu: {t}", .{err});
         std.process.exit(1);
     };
-    hv.setRegister(id, .pc, ram) catch unreachable;
+    hv.setRegister(id, .{ .arm64 = .pc }, ram) catch unreachable;
 
     // Apple lends the guest no interrupt controller, so the VMM drives the line
     // itself. Raising and releasing it must at least be accepted.
@@ -133,14 +133,14 @@ pub fn main() void {
     // The flag register says the transmitter is empty and nothing has arrived, and
     // that value had to be written back into the guest register for the guest to
     // carry on to the call above.
-    const loaded = hv.getRegister(id, .x2) catch |err| fatal(err, machine);
+    const loaded = hv.getRegister(id, .{ .arm64 = .x2 }) catch |err| fatal(err, machine);
     check(loaded == (1 << 7) | (1 << 4), "the guest got the flags back, 0x{x}", .{loaded});
 
     // Hand the rest to the run loop, which is the same loop the KVM side uses. The
     // guest asks to power off, and nothing here knows which hypervisor answered it.
     // The program is a handful of instructions, so the budget is small. This runs on
     // a machine other people share and a spinning guest must not outlive the test.
-    hv.setRegister(id, .x0, arm64.psci.version_number) catch unreachable;
+    hv.setRegister(id, .{ .arm64 = .x0 }, arm64.psci.version_number) catch unreachable;
     const reason = core.Launch.run(hv, id, .{ .bus = &bus, .exits = 64 }) catch |err| fatal(err, machine);
     check(reason == .shutdown, "the run loop stopped because the guest asked to, got {t}", .{reason});
 

@@ -114,6 +114,7 @@ fn cast(ctx: *anyopaque) *Machine {
 }
 
 fn record(self: *Machine, err: anyerror) Backend.Error {
+    if (err == error.NoSuchRegister) return Backend.Error.NoSuchRegister;
     self.fault = err;
     return Backend.Error.HypervisorFault;
 }
@@ -231,7 +232,7 @@ test "a guest prints through the backend interface, not through kvm directly" {
     // spins, so two exits come back and the loop never reaches the last instruction.
     const entry, const code, const spins = switch (builtin.cpu.arch) {
         .aarch64 => .{
-            Backend.Register.pc,
+            Backend.Register{ .arm64 = .pc },
             &[_]u8{
                 0x01, 0x20, 0xa1, 0xd2, // movz x1, #0x0900, lsl #16   x1 = the uart
                 0x00, 0x0d, 0x80, 0x52, // movz w0, #0x68              'h'
@@ -245,7 +246,7 @@ test "a guest prints through the backend interface, not through kvm directly" {
         // The x86 backend cannot run a guest yet, so this never executes. The snippet is
         // named so the arch seam compiles; the real run arrives with the x86 vCPU.
         .x86_64 => .{
-            Backend.Register.rip,
+            Backend.Register{ .x86_64 = .rip },
             &[_]u8{
                 0xba, 0x00, 0x00, 0x00, 0x09, // mov edx, 0x09000000   the uart
                 0xb0, 0x68, //                  mov al, 'h'

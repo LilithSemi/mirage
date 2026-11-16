@@ -7,7 +7,7 @@
 //! register set come later.
 
 pub fn enter(hv: anytype, vcpu: anytype, layout: anytype) !void {
-    try hv.setRegister(vcpu, .rip, layout.entry);
-    try hv.setRegister(vcpu, .rsi, layout.device_tree);
-    try hv.setRegister(vcpu, .rflags, 0x2);
+    try hv.setRegister(vcpu, .{ .x86_64 = .rip }, layout.entry);
+    try hv.setRegister(vcpu, .{ .x86_64 = .rsi }, layout.device_tree);
+    try hv.setRegister(vcpu, .{ .x86_64 = .rflags }, 0x2);
 }

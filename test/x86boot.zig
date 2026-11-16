@@ -252,7 +252,7 @@ test "a real x86 kernel boots to its serial banner" {
     if (std.mem.indexOf(u8, log, banner) == null) {
         // The guest rip says where it got to, which a log that is only a prompt does not. Reading it
         // needs the concrete vCPU, the same one the boot entry took.
-        const rip = machine.vcpus[id].getRegister(.rip) catch 0;
+        const rip = machine.vcpus[id].getRegister(.{ .x86_64 = .rip }) catch 0;
         std.debug.print(
             "\n=== no banner after {d} exits, stopped {?}, rip {x}, unmapped {d} ===\n{s}\n=== end ===\n",
             .{ exits, stopped, rip, bus.unmapped, log },
@@ -391,7 +391,7 @@ test "a real x86 kernel boots to a guest in userspace and stops cleanly" {
     if (std.mem.indexOf(u8, log, alive) == null or !powered_off) {
         // Where the guest got to, for a run that reached neither userspace nor the ACPI poweroff.
         // The rip needs the concrete vCPU, the same one the boot entry took.
-        const rip = machine.vcpus[id].getRegister(.rip) catch 0;
+        const rip = machine.vcpus[id].getRegister(.{ .x86_64 = .rip }) catch 0;
         std.debug.print(
             "\n=== after {d} exits, stopped {?}, powered_off {}, rip {x}, unmapped {d} ===\n{s}\n=== end ===\n",
             .{ exits, stopped, powered_off, rip, bus.unmapped, log },
@@ -532,7 +532,7 @@ test "a real x86 kernel boots encrypted under sev and stops cleanly" {
     const log = sink.buffered();
 
     if (std.mem.indexOf(u8, log, alive) == null or !powered_off) {
-        const rip = machine.vcpus[id].getRegister(.rip) catch 0;
+        const rip = machine.vcpus[id].getRegister(.{ .x86_64 = .rip }) catch 0;
         std.debug.print(
             "\n=== sev: after {d} exits, stopped {?}, powered_off {}, rip {x}, c_bit {d} ===\n{s}\n=== end ===\n",
             .{ exits, stopped, powered_off, rip, c_bit, log },
@@ -677,7 +677,7 @@ test "a real x86 kernel boots encrypted under sev-es and stops cleanly" {
 
     if (std.mem.indexOf(u8, log, alive) == null or !powered_off) {
         // A sealed VMSA refuses a register read, so the rip is best-effort here.
-        const rip = machine.vcpus[id].getRegister(.rip) catch 0;
+        const rip = machine.vcpus[id].getRegister(.{ .x86_64 = .rip }) catch 0;
         std.debug.print(
             "\n=== sev-es: after {d} exits, stopped {?}, powered_off {}, rip {x}, c_bit {d} ===\n{s}\n=== end ===\n",
             .{ exits, stopped, powered_off, rip, c_bit, log },
@@ -1034,7 +1034,7 @@ test "an x86 guest talks over vsock and sends the launch chain" {
     if (!heard_hello) {
         const connected = std.mem.indexOf(u8, log, channel_open) != null;
         const exchanged = std.mem.indexOf(u8, log, channel_said) != null;
-        const rip = machine.vcpus[id].getRegister(.rip) catch 0;
+        const rip = machine.vcpus[id].getRegister(.{ .x86_64 = .rip }) catch 0;
         std.debug.print(
             "\n=== after {d} exits, stopped {?}, powered_off {}, rip {x}, unmapped {d}, heard {d}, " ++
                 "serial-open {}, serial-said {} ===\n{s}\n=== end ===\n",
@@ -1185,7 +1185,7 @@ test "an x86 guest boots from an erofs root over virtio-mmio" {
     const booted = std.mem.indexOf(u8, log, alive) != null;
 
     if (!booted) {
-        const rip = machine.vcpus[id].getRegister(.rip) catch 0;
+        const rip = machine.vcpus[id].getRegister(.{ .x86_64 = .rip }) catch 0;
         std.debug.print(
             "\n=== after {d} exits, stopped {?}, powered_off {}, rip {x}, unmapped {d} ===\n{s}\n=== end ===\n",
             .{ exits, stopped, powered_off, rip, bus.unmapped, log },

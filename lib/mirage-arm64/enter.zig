@@ -6,6 +6,7 @@
 //! and device tree addresses are read.
 
 const boot = @import("boot.zig");
+const registers = @import("registers.zig");
 const testing = @import("mirage-testing");
 
 pub fn enter(hv: anytype, vcpu: anytype, layout: anytype) !void {
@@ -13,7 +14,13 @@ pub fn enter(hv: anytype, vcpu: anytype, layout: anytype) !void {
         hv: @TypeOf(hv),
         vcpu: @TypeOf(vcpu),
 
-        pub fn setRegister(self: @This(), reg: anytype, val: u64) !void {
+        /// The register type the hypervisor underneath names. Taking it from there rather than
+        /// leaving it open is what makes the registers `boot.enter` writes get checked here. A
+        /// shim that took any register at all would pass an architecture's name through to a
+        /// hypervisor that does not run it.
+        pub const Register = @TypeOf(hv).Register;
+
+        pub fn setRegister(self: @This(), reg: Register, val: u64) !void {
             try self.hv.setRegister(self.vcpu, reg, val);
         }
     };
@@ -24,9 +31,16 @@ test "enter instantiates through the boot path" {
     // The shim's setRegister must be reachable from boot.enter, which lives in another file. A
     // non-pub method compiles until something instantiates enter, so this test is what keeps the
     // generic entry path (core.Launch.enter -> arch.enter) building for an arm64 guest.
+    //
+    // The recorder names a register type, the way a hypervisor does. A recorder that took any
+    // register would let a register of the wrong shape through, and the fault would then wait
+    // until a program linked this path.
     const Recorder = struct {
         count: *usize,
-        pub fn setRegister(self: @This(), vcpu: u32, reg: anytype, val: u64) !void {
+
+        pub const Register = union(enum) { arm64: registers.Register };
+
+        pub fn setRegister(self: @This(), vcpu: u32, reg: Register, val: u64) !void {
             _ = vcpu;
             _ = reg;
             _ = val;

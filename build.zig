@@ -73,6 +73,9 @@ pub fn build(b: *std.Build) void {
         .{ .name = "mirage-acpi", .module = acpi },
         .{ .name = "almanac", .module = almanac },
     });
+    // The architecture Mirage emulates rather than runs on. It is built on every host, because a
+    // guest of this shape is a guest on any of them.
+    const riscv64 = add.lib("mirage-riscv64", &.{});
     // One architecture, chosen by the target, exposed under the one name the backend and
     // the core name. The concrete modules stay available where a file names an arch.
     const arch = switch (target.result.cpu.arch) {
@@ -84,6 +87,8 @@ pub fn build(b: *std.Build) void {
         .{ .name = "mirage-memory", .module = memory },
         .{ .name = "mirage-device", .module = device },
         .{ .name = "mirage-arm64", .module = arm64 },
+        .{ .name = "mirage-x86_64", .module = x86_64 },
+        .{ .name = "mirage-riscv64", .module = riscv64 },
         .{ .name = "mirage-arch", .module = arch },
     });
     const core = add.lib("mirage-core", &.{

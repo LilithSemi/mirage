@@ -139,11 +139,11 @@ fn driveSecondary(given: Secondary) void {
 
     // Where the guest said to begin, and what it said to begin with. The rest of the registers are
     // the guest's own business and the power interface says they are zero.
-    hv.setRegister(id, .pc, waiting[id].entry) catch return;
-    hv.setRegister(id, .x0, waiting[id].context) catch return;
-    hv.setRegister(id, .x1, 0) catch return;
-    hv.setRegister(id, .x2, 0) catch return;
-    hv.setRegister(id, .x3, 0) catch return;
+    hv.setRegister(id, .{ .arm64 = .pc }, waiting[id].entry) catch return;
+    hv.setRegister(id, .{ .arm64 = .x0 }, waiting[id].context) catch return;
+    hv.setRegister(id, .{ .arm64 = .x1 }, 0) catch return;
+    hv.setRegister(id, .{ .arm64 = .x2 }, 0) catch return;
+    hv.setRegister(id, .{ .arm64 = .x3 }, 0) catch return;
 
     _ = core.Launch.run(hv, id, given.driving) catch return;
 }

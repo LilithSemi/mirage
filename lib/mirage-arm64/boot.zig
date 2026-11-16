@@ -180,11 +180,11 @@ pub const Layout = struct {
 /// architectures meet; arm's needs only the few general registers. The vCPU is passed in rather than
 /// imported, so this stays below the backend.
 pub fn enter(vcpu: anytype, layout: Layout) !void {
-    try vcpu.setRegister(.pc, layout.entry);
-    try vcpu.setRegister(.x0, layout.device_tree);
-    try vcpu.setRegister(.x1, 0);
-    try vcpu.setRegister(.x2, 0);
-    try vcpu.setRegister(.x3, 0);
+    try vcpu.setRegister(.{ .arm64 = .pc }, layout.entry);
+    try vcpu.setRegister(.{ .arm64 = .x0 }, layout.device_tree);
+    try vcpu.setRegister(.{ .arm64 = .x1 }, 0);
+    try vcpu.setRegister(.{ .arm64 = .x2 }, 0);
+    try vcpu.setRegister(.{ .arm64 = .x3 }, 0);
 }
 
 pub const PrepareError = error{

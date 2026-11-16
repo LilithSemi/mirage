@@ -177,7 +177,7 @@ pub fn run(hv: Backend, vcpu: Backend.VcpuId, options: Run) RunError!Reason {
             // which hypervisor it is on. Only an architecture with a power interface
             // reaches these; the x86 hypervisor never emits one.
             .psci => |call| if (comptime arch.has_power) switch (arch.psci.handle(.{ .function = call.function, .args = call.args })) {
-                .value => |value| try hv.setRegister(vcpu, .x0, value),
+                .value => |value| try hv.setRegister(vcpu, .{ .arm64 = .x0 }, value),
                 .power_off => return .shutdown,
                 .reset => return .reset,
                 // Starting a CPU belongs to whoever runs them. A caller that gave nobody to ask
@@ -188,7 +188,7 @@ pub fn run(hv: Backend, vcpu: Backend.VcpuId, options: Run) RunError!Reason {
                         defer release(options);
                         break :once who.start(who.ctx, asked.target, asked.entry, asked.context);
                     } else false;
-                    try hv.setRegister(vcpu, .x0, if (answer) arch.psci.success else arch.psci.not_supported);
+                    try hv.setRegister(vcpu, .{ .arm64 = .x0 }, if (answer) arch.psci.success else arch.psci.not_supported);
                 },
             } else unreachable,
 
@@ -345,7 +345,7 @@ test "a guest asking for the psci version is answered and carries on" {
         _ = try run(hv, id, .{ .bus = &bus });
 
         // The answer goes back in x0, which is where the guest looks for it.
-        try testing.expectEqual(arm64.psci.version_number, mock.register(id, .x0));
+        try testing.expectEqual(arm64.psci.version_number, mock.register(id, .{ .arm64 = .x0 }));
     }
 }
 
@@ -362,7 +362,7 @@ test "a guest asking to start a second cpu is told no rather than ignored" {
         var bus: device.Bus = .{ .devices = &devices };
 
         _ = try run(hv, id, .{ .bus = &bus });
-        try testing.expectEqual(arm64.psci.not_supported, mock.register(id, .x0));
+        try testing.expectEqual(arm64.psci.not_supported, mock.register(id, .{ .arm64 = .x0 }));
     }
 }
 

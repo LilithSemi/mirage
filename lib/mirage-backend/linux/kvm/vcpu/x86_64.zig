@@ -238,7 +238,7 @@ const Cpuid2Buffer = extern struct {
 
 pub const Run = shared.Run;
 
-pub const Error = error{HypervisorFault} || ioctl.Error || std.posix.MMapError;
+pub const Error = error{ HypervisorFault, NoSuchRegister } || ioctl.Error || std.posix.MMapError;
 
 /// Which exit the last run came back with, kept for routing completeMmioRead.
 /// An IO exit records the data_offset so the completion can write back to the right place.
@@ -478,9 +478,13 @@ pub fn deinit(self: *Vcpu) void {
 }
 
 pub fn setRegister(self: *Vcpu, reg: Backend.Register, value: u64) Error!void {
+    const which = switch (reg) {
+        .x86_64 => |one| one,
+        else => return error.NoSuchRegister,
+    };
     var regs: Regs = undefined;
     _ = try ioctl.call(self.fd, comptime ioctl.request(.read, Regs, nr.get_regs), @intFromPtr(&regs));
-    switch (reg) {
+    switch (which) {
         .rip => regs.rip = value,
         .rsi => regs.rsi = value,
         .rdi => regs.rdi = value,
@@ -492,9 +496,13 @@ pub fn setRegister(self: *Vcpu, reg: Backend.Register, value: u64) Error!void {
 }
 
 pub fn getRegister(self: *Vcpu, reg: Backend.Register) Error!u64 {
+    const which = switch (reg) {
+        .x86_64 => |one| one,
+        else => return error.NoSuchRegister,
+    };
     var regs: Regs = undefined;
     _ = try ioctl.call(self.fd, comptime ioctl.request(.read, Regs, nr.get_regs), @intFromPtr(&regs));
-    return switch (reg) {
+    return switch (which) {
         .rip => regs.rip,
         .rsi => regs.rsi,
         .rdi => regs.rdi,
@@ -793,10 +801,10 @@ test "an x86 register written is the register read back" {
     defer vm.deinit();
     var cpu = try Vcpu.create(&vm, 0);
     defer cpu.deinit();
-    try cpu.setRegister(.rip, 0x1000);
-    try cpu.setRegister(.rsi, 0xdead_beef);
-    try testing.expectEqual(@as(u64, 0x1000), try cpu.getRegister(.rip));
-    try testing.expectEqual(@as(u64, 0xdead_beef), try cpu.getRegister(.rsi));
+    try cpu.setRegister(.{ .x86_64 = .rip }, 0x1000);
+    try cpu.setRegister(.{ .x86_64 = .rsi }, 0xdead_beef);
+    try testing.expectEqual(@as(u64, 0x1000), try cpu.getRegister(.{ .x86_64 = .rip }));
+    try testing.expectEqual(@as(u64, 0xdead_beef), try cpu.getRegister(.{ .x86_64 = .rsi }));
 }
 
 test "an x86 store to unmapped memory comes back as an mmio write" {
@@ -809,7 +817,7 @@ test "an x86 store to unmapped memory comes back as an mmio write" {
     try memory.write(0x1000, &code);
     var cpu = try Vcpu.create(&vm, 0);
     defer cpu.deinit();
-    try cpu.setRegister(.rip, 0x1000);
+    try cpu.setRegister(.{ .x86_64 = .rip }, 0x1000);
     try testing.expectEqual(Backend.Exit{
         .mmio_write = .{ .gpa = 0xd000_0000, .size = .byte, .value = 0x4d },
     }, try cpu.run());
@@ -825,7 +833,7 @@ test "an x86 out instruction comes back as a port write" {
     try memory.write(ram, &code);
     var cpu = try Vcpu.create(&vm, 0);
     defer cpu.deinit();
-    try cpu.setRegister(.rip, ram);
+    try cpu.setRegister(.{ .x86_64 = .rip }, ram);
     try testing.expectEqual(Backend.Exit{
         .port_out = .{ .port = 0xe9, .size = .byte, .value = 0x4d },
     }, try cpu.run());
@@ -843,7 +851,7 @@ test "an x86 in instruction takes the value the host completes" {
     try memory.write(ram, &code);
     var cpu = try Vcpu.create(&vm, 0);
     defer cpu.deinit();
-    try cpu.setRegister(.rip, ram);
+    try cpu.setRegister(.{ .x86_64 = .rip }, ram);
     // First exit: the guest read a port and is waiting for the host to fill the value.
     try testing.expectEqual(Backend.Exit{
         .port_in = .{ .port = 0xe9, .size = .byte },
@@ -888,16 +896,16 @@ test "everything an x86 vcpu holds goes out and comes back" {
     defer vm.deinit();
     var cpu = try Vcpu.create(&vm, 0);
     defer cpu.deinit();
-    try cpu.setRegister(.rip, 0x4008_0000);
-    try cpu.setRegister(.rsi, 0xfeed_face);
+    try cpu.setRegister(.{ .x86_64 = .rip }, 0x4008_0000);
+    try cpu.setRegister(.{ .x86_64 = .rsi }, 0xfeed_face);
 
     var blob: [8192]u8 = undefined;
     const used = try cpu.save(&.{}, &blob);
 
-    try cpu.setRegister(.rip, 0x1000);
-    try cpu.setRegister(.rsi, 0);
+    try cpu.setRegister(.{ .x86_64 = .rip }, 0x1000);
+    try cpu.setRegister(.{ .x86_64 = .rsi }, 0);
     _ = try cpu.load(blob[0..used]);
 
-    try testing.expectEqual(@as(u64, 0x4008_0000), try cpu.getRegister(.rip));
-    try testing.expectEqual(@as(u64, 0xfeed_face), try cpu.getRegister(.rsi));
+    try testing.expectEqual(@as(u64, 0x4008_0000), try cpu.getRegister(.{ .x86_64 = .rip }));
+    try testing.expectEqual(@as(u64, 0xfeed_face), try cpu.getRegister(.{ .x86_64 = .rsi }));
 }

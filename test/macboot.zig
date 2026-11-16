@@ -209,11 +209,11 @@ fn driveSecondary(shared: Shared) void {
     }
     if (stopping.load(.acquire)) return;
 
-    hv.setRegister(id, .pc, waiting[id].entry) catch return;
-    hv.setRegister(id, .x0, waiting[id].context) catch return;
-    hv.setRegister(id, .x1, 0) catch return;
-    hv.setRegister(id, .x2, 0) catch return;
-    hv.setRegister(id, .x3, 0) catch return;
+    hv.setRegister(id, .{ .arm64 = .pc }, waiting[id].entry) catch return;
+    hv.setRegister(id, .{ .arm64 = .x0 }, waiting[id].context) catch return;
+    hv.setRegister(id, .{ .arm64 = .x1 }, 0) catch return;
+    hv.setRegister(id, .{ .arm64 = .x2 }, 0) catch return;
+    hv.setRegister(id, .{ .arm64 = .x3 }, 0) catch return;
 
     while (!stopping.load(.acquire)) {
         hold();
@@ -236,7 +236,7 @@ fn driveSecondary(shared: Shared) void {
             // This CPU's own timer, which belongs to it and to no other.
             .timer => shared.gic.raiseOn(id, arm64.timer.virtual_intid),
             .psci => |call| switch (arm64.psci.handle(.{ .function = call.function, .args = call.args })) {
-                .value => |value| hv.setRegister(id, .x0, value) catch break,
+                .value => |value| hv.setRegister(id, .{ .arm64 = .x0 }, value) catch break,
                 // A CPU turning itself off stops being a CPU that runs. The machine carries on.
                 .power_off, .reset => return,
                 .start_cpu => |wanted| startCpu(shared.machine, wanted.target, wanted.entry, wanted.context, id),
@@ -260,10 +260,10 @@ fn startCpu(machine: *backend.hvf.Machine, target: u64, entry: u64, context: u64
         waiting[index].entry = entry;
         waiting[index].context = context;
         waiting[index].wanted.store(true, .release);
-        hv.setRegister(asker, .x0, arm64.psci.success) catch {};
+        hv.setRegister(asker, .{ .arm64 = .x0 }, arm64.psci.success) catch {};
         return;
     }
-    hv.setRegister(asker, .x0, arm64.psci.not_supported) catch {};
+    hv.setRegister(asker, .{ .arm64 = .x0 }, arm64.psci.not_supported) catch {};
 }
 /// A guest that never stops would spin here forever. A signal with no restart flag brings a CPU out of
 /// the hypervisor the same way it brings one out of KVM.
@@ -652,7 +652,7 @@ pub fn main() void {
                 }
             },
             .psci => |call| switch (arm64.psci.handle(.{ .function = call.function, .args = call.args })) {
-                .value => |value| hv.setRegister(id, .x0, value) catch unreachable,
+                .value => |value| hv.setRegister(id, .{ .arm64 = .x0 }, value) catch unreachable,
                 // Record what it means rather than how it arrived, which is what
                 // `Launch.run` does with the same call.
                 .power_off => {

@@ -120,7 +120,11 @@ fn cpu(self: *Machine, id: Backend.VcpuId) Backend.Error!*Vcpu {
 
 /// Which framework register a name means, or nothing for a name that is not a general register.
 fn register(reg: Backend.Register) ?hv.Reg {
-    return switch (reg) {
+    const which = switch (reg) {
+        .arm64 => |one| one,
+        else => return null,
+    };
+    return switch (which) {
         .pc => .pc,
         .x0 => .x0,
         .x1 => .x1,
@@ -133,7 +137,11 @@ fn register(reg: Backend.Register) ?hv.Reg {
 /// The names that are system registers instead. The framework takes those through a call of their
 /// own, by the encoding the architecture gives them.
 fn systemRegister(reg: Backend.Register) ?hv.SysReg {
-    return switch (reg) {
+    const which = switch (reg) {
+        .arm64 => |one| one,
+        else => return null,
+    };
+    return switch (which) {
         .esr => .esr_el1,
         .far => .far_el1,
         else => null,
@@ -338,6 +346,7 @@ fn setInterrupt(ctx: *anyopaque, id: Backend.VcpuId, level: bool) Backend.Error!
 
 fn setRegister(ctx: *anyopaque, id: Backend.VcpuId, reg: Backend.Register, value: u64) Backend.Error!void {
     const self = cast(ctx);
+    if (reg != .arm64) return Backend.Error.NoSuchRegister;
     const target = try self.cpu(id);
     // A syndrome is the hypervisor's account of what the guest did, so there is nothing a VMM
     // could mean by writing one.
@@ -348,6 +357,7 @@ fn setRegister(ctx: *anyopaque, id: Backend.VcpuId, reg: Backend.Register, value
 
 fn getRegister(ctx: *anyopaque, id: Backend.VcpuId, reg: Backend.Register) Backend.Error!u64 {
     const self = cast(ctx);
+    if (reg != .arm64) return Backend.Error.NoSuchRegister;
     const target = try self.cpu(id);
     var value: u64 = 0;
     if (systemRegister(reg)) |named| {

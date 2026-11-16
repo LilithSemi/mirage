@@ -36,7 +36,7 @@ pub fn main() void {
 
     const hv = machine.backend();
     const id = hv.addVcpu() catch unreachable;
-    hv.setRegister(id, .pc, ram) catch unreachable;
+    hv.setRegister(id, .{ .arm64 = .pc }, ram) catch unreachable;
 
     for (0..2) |step| {
         const exit = hv.run(id) catch |e| {

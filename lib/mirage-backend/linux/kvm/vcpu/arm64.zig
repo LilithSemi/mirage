@@ -52,7 +52,7 @@ const psci_feature = 2;
 const exit = shared.exit;
 const event = shared.event;
 
-pub const Error = error{HypervisorFault} || ioctl.Error || std.posix.MMapError;
+pub const Error = error{ HypervisorFault, NoSuchRegister } || ioctl.Error || std.posix.MMapError;
 
 pub const VcpuInit = extern struct {
     target: u32,
@@ -86,8 +86,12 @@ fn sysReg(comptime op0: u64, comptime op1: u64, comptime crn: u64, comptime crm:
         (op0 << 14) | (op1 << 11) | (crn << 7) | (crm << 3) | op2;
 }
 
-fn registerId(reg: Backend.Register) u64 {
-    return switch (reg) {
+fn registerId(reg: Backend.Register) Error!u64 {
+    const which = switch (reg) {
+        .arm64 => |one| one,
+        else => return error.NoSuchRegister,
+    };
+    return switch (which) {
         .x0 => comptime coreReg(0),
         .x1 => comptime coreReg(8),
         .x2 => comptime coreReg(16),
@@ -145,13 +149,13 @@ pub fn deinit(self: *Vcpu) void {
 
 pub fn setRegister(self: *Vcpu, reg: Backend.Register, value: u64) Error!void {
     var local = value;
-    const one: OneReg = .{ .id = registerId(reg), .addr = @intFromPtr(&local) };
+    const one: OneReg = .{ .id = try registerId(reg), .addr = @intFromPtr(&local) };
     _ = try ioctl.call(self.fd, comptime ioctl.request(.write, OneReg, nr.set_one_reg), @intFromPtr(&one));
 }
 
 pub fn getRegister(self: *Vcpu, reg: Backend.Register) Error!u64 {
     var value: u64 = 0;
-    const one: OneReg = .{ .id = registerId(reg), .addr = @intFromPtr(&value) };
+    const one: OneReg = .{ .id = try registerId(reg), .addr = @intFromPtr(&value) };
     // `KVM_GET_ONE_REG` is declared `_IOW` in the kernel header, not `_IOR`. The
     // number has to match what the kernel registered, however it reads.
     _ = try ioctl.call(self.fd, comptime ioctl.request(.write, OneReg, nr.get_one_reg), @intFromPtr(&one));
@@ -229,11 +233,11 @@ test "a register written is the register read back" {
     var cpu = try Vcpu.create(&vm, 0);
     defer cpu.deinit();
 
-    try cpu.setRegister(.pc, ram);
-    try cpu.setRegister(.x0, 0xdead_beef);
+    try cpu.setRegister(.{ .arm64 = .pc }, ram);
+    try cpu.setRegister(.{ .arm64 = .x0 }, 0xdead_beef);
 
-    try testing.expectEqual(@as(u64, ram), try cpu.getRegister(.pc));
-    try testing.expectEqual(@as(u64, 0xdead_beef), try cpu.getRegister(.x0));
+    try testing.expectEqual(@as(u64, ram), try cpu.getRegister(.{ .arm64 = .pc }));
+    try testing.expectEqual(@as(u64, 0xdead_beef), try cpu.getRegister(.{ .arm64 = .x0 }));
 }
 
 test "a guest that stores to unmapped memory comes back as an mmio write" {
@@ -256,7 +260,7 @@ test "a guest that stores to unmapped memory comes back as an mmio write" {
 
     var cpu = try Vcpu.create(&vm, 0);
     defer cpu.deinit();
-    try cpu.setRegister(.pc, ram);
+    try cpu.setRegister(.{ .arm64 = .pc }, ram);
 
     const result = try cpu.run();
     try testing.expectEqual(Backend.Exit{
@@ -294,7 +298,7 @@ test "a guest prints through the serial port and the host receives it" {
 
     var cpu = try Vcpu.create(&vm, 0);
     defer cpu.deinit();
-    try cpu.setRegister(.pc, ram);
+    try cpu.setRegister(.{ .arm64 = .pc }, ram);
 
     // Three stores, so three exits. A fourth would never return, because the guest
     // is spinning by then.
@@ -333,7 +337,7 @@ test "the guest gets a real psci version rather than a missing one" {
 
     var cpu = try Vcpu.create(&vm, 0);
     defer cpu.deinit();
-    try cpu.setRegister(.pc, ram);
+    try cpu.setRegister(.{ .arm64 = .pc }, ram);
 
     const version = switch (try cpu.run()) {
         .mmio_write => |w| w.value,
@@ -446,7 +450,7 @@ test "a vcpu says which registers it will talk about" {
     // ways of naming a register agree.
     var found_pc = false;
     for (list) |reg| {
-        if (reg == registerId(.pc)) found_pc = true;
+        if (reg == try registerId(.{ .arm64 = .pc })) found_pc = true;
     }
     try std.testing.expect(found_pc);
 }
@@ -460,16 +464,16 @@ test "a register read by its identifier is the one written by name" {
 
     // Written the way a launch writes it, read the way a snapshot reads it. If these disagreed,
     // a snapshot would hold something other than what the guest was running with.
-    try cpu.setRegister(.pc, 0x4008_0000);
+    try cpu.setRegister(.{ .arm64 = .pc }, 0x4008_0000);
 
     var bytes: [8]u8 = undefined;
-    try cpu.readRaw(registerId(.pc), &bytes);
+    try cpu.readRaw(try registerId(.{ .arm64 = .pc }), &bytes);
     try testing.expectEqual(@as(u64, 0x4008_0000), std.mem.readInt(u64, &bytes, .little));
 
     // And the other way round.
     std.mem.writeInt(u64, &bytes, 0x4100_0000, .little);
-    try cpu.writeRaw(registerId(.pc), &bytes);
-    try testing.expectEqual(@as(u64, 0x4100_0000), try cpu.getRegister(.pc));
+    try cpu.writeRaw(try registerId(.{ .arm64 = .pc }), &bytes);
+    try testing.expectEqual(@as(u64, 0x4100_0000), try cpu.getRegister(.{ .arm64 = .pc }));
 }
 
 /// The largest register the kernel names. The vector registers are sixteen bytes and nothing
@@ -580,20 +584,20 @@ test "everything a vcpu holds goes out and comes back" {
     defer gpa.free(blob);
 
     // Something to recognise afterwards, set the way a launch sets it.
-    try cpu.setRegister(.pc, 0x4008_0000);
-    try cpu.setRegister(.x0, 0xfeed_face);
+    try cpu.setRegister(.{ .arm64 = .pc }, 0x4008_0000);
+    try cpu.setRegister(.{ .arm64 = .x0 }, 0xfeed_face);
 
     const ids_again = try cpu.registerList(ids_buffer);
     const used = try cpu.save(ids_again, blob);
     try testing.expectEqual(room, used);
 
     // Move on, so a restore that does nothing would be caught.
-    try cpu.setRegister(.pc, 0x0000_1000);
-    try cpu.setRegister(.x0, 0);
+    try cpu.setRegister(.{ .arm64 = .pc }, 0x0000_1000);
+    try cpu.setRegister(.{ .arm64 = .x0 }, 0);
 
     const back = try cpu.load(blob[0..used]);
-    try testing.expectEqual(@as(u64, 0x4008_0000), try cpu.getRegister(.pc));
-    try testing.expectEqual(@as(u64, 0xfeed_face), try cpu.getRegister(.x0));
+    try testing.expectEqual(@as(u64, 0x4008_0000), try cpu.getRegister(.{ .arm64 = .pc }));
+    try testing.expectEqual(@as(u64, 0xfeed_face), try cpu.getRegister(.{ .arm64 = .x0 }));
 
     // Every register is accounted for, and at least most went in. Measured on an Ampere Altra:
     // all 257 of them, none refused. A host that makes some read only is still correct, which is
@@ -612,6 +616,6 @@ test "a saved vcpu that stops in the middle of a value is refused" {
     // Eight bytes of identifier and nothing behind it. A loader that reads the value anyway
     // reads whatever follows the buffer.
     var blob: [8]u8 = undefined;
-    std.mem.writeInt(u64, &blob, registerId(.pc), .little);
+    std.mem.writeInt(u64, &blob, try registerId(.{ .arm64 = .pc }), .little);
     try testing.expectError(Error.InvalidArgument, cpu.load(&blob));
 }

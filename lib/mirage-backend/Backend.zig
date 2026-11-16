@@ -20,8 +20,16 @@ pub const VcpuId = u32;
 /// There is one such enum and `mirage-device` owns it.
 pub const Size = @import("mirage-device").Size;
 
-/// The registers a launch names, from whichever architecture this build runs on.
-pub const Register = @import("mirage-arch").Register;
+/// The registers a launch names, and the architecture each one belongs to.
+///
+/// The host's architecture and the guest's are the same while a hypervisor runs the guest on the
+/// hardware under it. They stop being the same when a backend emulates a cpu instead. So a
+/// register carries its architecture, and a backend given one from another architecture says so.
+pub const Register = union(enum) {
+    arm64: @import("mirage-arm64").Register,
+    x86_64: @import("mirage-x86_64").Register,
+    riscv64: @import("mirage-riscv64").Register,
+};
 
 pub const GuestMemory = @import("mirage-memory").GuestMemory;
 
@@ -48,6 +56,9 @@ pub const Exit = union(enum) {
 pub const Error = error{
     TooManyVcpus,
     NoSuchVcpu,
+    /// A register from an architecture this backend does not run. The caller named it, so this is
+    /// the caller being wrong and it is reported rather than guessed at.
+    NoSuchRegister,
     HypervisorFault,
 };
 
@@ -102,10 +113,30 @@ pub const Mock = struct {
     script: []const Exit,
     next: usize = 0,
     vcpus: u32 = 0,
-    registers: [max_vcpus]std.EnumArray(Register, u64) = @splat(.initFill(0)),
+    registers: [max_vcpus]Bank = @splat(.{}),
     last_completion: ?u64 = null,
     /// The last level the run loop asked for, so a test can see the line move.
     interrupt: bool = false,
+
+    /// The values of one CPU, kept apart per architecture because a register is only a name within
+    /// its own architecture.
+    const Bank = struct {
+        arm64: std.EnumArray(@FieldType(Register, "arm64"), u64) = .initFill(0),
+        x86_64: std.EnumArray(@FieldType(Register, "x86_64"), u64) = .initFill(0),
+        riscv64: std.EnumArray(@FieldType(Register, "riscv64"), u64) = .initFill(0),
+
+        fn get(self: *const Bank, reg: Register) u64 {
+            return switch (reg) {
+                inline else => |one, tag| @field(self, @tagName(tag)).get(one),
+            };
+        }
+
+        fn set(self: *Bank, reg: Register, value: u64) void {
+            switch (reg) {
+                inline else => |one, tag| @field(self, @tagName(tag)).set(one, value),
+            }
+        }
+    };
 
     pub fn init(script: []const Exit) Mock {
         return .{ .script = script };
@@ -209,8 +240,8 @@ test "completing an mmio read records the value the device produced" {
 /// The two registers these tests exercise, named per architecture so the mock proves
 /// the same thing on both: the program counter, and one argument register.
 const test_regs = switch (builtin.cpu.arch) {
-    .aarch64 => .{ .pc = Register.pc, .arg = Register.x0 },
-    .x86_64 => .{ .pc = Register.rip, .arg = Register.rsi },
+    .aarch64 => .{ .pc = Register{ .arm64 = .pc }, .arg = Register{ .arm64 = .x0 } },
+    .x86_64 => .{ .pc = Register{ .x86_64 = .rip }, .arg = Register{ .x86_64 = .rsi } },
     else => @compileError("mirage runs on aarch64 and x86_64"),
 };
 const pc_reg = test_regs.pc;
@@ -271,4 +302,16 @@ test "a register goes in and comes back out through the interface" {
 
     // A vCPU nobody made is refused rather than read out of the array behind it.
     try testing.expectError(Error.NoSuchVcpu, hv.getRegister(id + 1, pc_reg));
+}
+
+test "a register says which architecture it belongs to" {
+    const pc: Register = .{ .arm64 = .pc };
+    const riscv_pc: Register = .{ .riscv64 = .pc };
+
+    // Each architecture has a program counter, and the two are not the same register. A type
+    // that could not tell them apart would let a backend answer for a guest it is not running.
+    // A tagged union compares against an enum literal by its tag, which is the test here.
+    try testing.expectEqual(true, pc == .arm64);
+    try testing.expectEqual(true, riscv_pc == .riscv64);
+    try testing.expectEqual(true, pc != .riscv64);
 }
