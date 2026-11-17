@@ -1,8 +1,7 @@
-//! Run one instruction of the RV64IMA set and the system instructions on a hart.
+//! Run one instruction of the RV64IMAFD set and the system instructions on a hart.
 //!
-//! An operation that this file does not write raises an illegal instruction trap that carries
-//! the instruction word. The `else` arm of `run` does that, so an operation that nobody has
-//! written yet traps and never does nothing.
+//! A word the decoder does not know raises an illegal instruction trap that carries the word.
+//! The switch in `run` has no `else` arm, so an operation that nobody has written does not compile.
 
 const std = @import("std");
 const testing = @import("mirage-testing");
@@ -11,6 +10,7 @@ const riscv64 = @import("mirage-riscv64");
 const decode = @import("vulcan-target").riscv64.decode;
 
 const Clock = @import("Clock.zig");
+const float = @import("float.zig");
 const Hart = @import("Hart.zig");
 
 const Bus = device.Bus;
@@ -293,9 +293,73 @@ fn run(hart: *Hart, fetched: Hart.Fetched) Hart.Trapped!Stepped {
             outcome = .idle;
         },
 
-        // Every other operation raises an illegal instruction: the floating point set, which this
-        // hart has no registers for, and a word the decoder does not know.
-        else => return illegal(hart, fetched.word),
+        // A word the decoder does not know raises an illegal instruction. The switch has no `else`
+        // arm, so an operation the decoder gains does not compile until it is placed here.
+        .unknown => return illegal(hart, fetched.word),
+
+        .flw,
+        .fsw,
+        .fld,
+        .fsd,
+        .fmadd_s,
+        .fmsub_s,
+        .fnmsub_s,
+        .fnmadd_s,
+        .fadd_s,
+        .fsub_s,
+        .fmul_s,
+        .fdiv_s,
+        .fsqrt_s,
+        .fsgnj_s,
+        .fsgnjn_s,
+        .fsgnjx_s,
+        .fmin_s,
+        .fmax_s,
+        .fcvt_w_s,
+        .fcvt_wu_s,
+        .fcvt_l_s,
+        .fcvt_lu_s,
+        .fmv_x_w,
+        .feq_s,
+        .flt_s,
+        .fle_s,
+        .fclass_s,
+        .fcvt_s_w,
+        .fcvt_s_wu,
+        .fcvt_s_l,
+        .fcvt_s_lu,
+        .fmv_w_x,
+        .fmadd_d,
+        .fmsub_d,
+        .fnmsub_d,
+        .fnmadd_d,
+        .fadd_d,
+        .fsub_d,
+        .fmul_d,
+        .fdiv_d,
+        .fsqrt_d,
+        .fsgnj_d,
+        .fsgnjn_d,
+        .fsgnjx_d,
+        .fmin_d,
+        .fmax_d,
+        .fcvt_s_d,
+        .fcvt_d_s,
+        .feq_d,
+        .flt_d,
+        .fle_d,
+        .fclass_d,
+        .fcvt_w_d,
+        .fcvt_wu_d,
+        .fcvt_l_d,
+        .fcvt_lu_d,
+        .fcvt_d_w,
+        .fcvt_d_wu,
+        .fcvt_d_l,
+        .fcvt_d_lu,
+        .fmv_x_d,
+        .fmv_d_x,
+        => try floating(hart, d, fetched.word),
     }
 
     hart.pc = next;
@@ -413,6 +477,193 @@ fn returnFromTrap(hart: *Hart, level: Hart.Privilege, word: u32) Hart.Trapped!u6
 fn illegal(hart: *Hart, word: u32) Hart.Trapped {
     hart.fault = .{ .cause = .illegal_instruction, .tval = word };
     return error.Trapped;
+}
+
+const Single = float.Single;
+const Double = float.Double;
+
+fn readFloat(comptime F: type, hart: *const Hart, reg: u5) F.Word {
+    return if (F == Single) float.unbox(hart.f[reg]) else hart.f[reg];
+}
+
+/// Any write to a float register leaves `FS` dirty, which is what tells an operating system that
+/// it has registers to save.
+fn writeFloat(comptime F: type, hart: *Hart, reg: u5, bits: F.Word) void {
+    hart.f[reg] = if (F == Single) float.box(bits) else bits;
+    hart.mstatus |= Hart.status.fs_dirty;
+}
+
+/// The mode an instruction rounds by. A mode of 7 reads `frm`, and a mode that no rounding
+/// has, in the instruction or in `frm`, is an illegal instruction.
+fn rounding(hart: *Hart, d: decode.Decoded, word: u32) Hart.Trapped!float.Round {
+    const mode: u3 = if (d.rm == 7) @truncate(hart.fcsr >> 5) else d.rm;
+    return std.enums.fromInt(float.Round, mode) orelse illegal(hart, word);
+}
+
+const Arith = enum { add, sub, mul, div, sqrt, madd, msub, nmsub, nmadd };
+
+fn arithmetic(comptime F: type, hart: *Hart, d: decode.Decoded, word: u32, env: *float.Env, kind: Arith) Hart.Trapped!void {
+    env.rm = try rounding(hart, d, word);
+    const a = readFloat(F, hart, d.rs1);
+    const b = readFloat(F, hart, d.rs2);
+    const c = readFloat(F, hart, d.rs3);
+    const answer = switch (kind) {
+        .add => F.add(env, a, b),
+        .sub => F.sub(env, a, b),
+        .mul => F.mul(env, a, b),
+        .div => F.div(env, a, b),
+        .sqrt => F.sqrt(env, a),
+        .madd => F.fma(env, a, b, c),
+        .msub => F.fma(env, a, b, c ^ F.sign_bit),
+        .nmsub => F.fma(env, a ^ F.sign_bit, b, c),
+        .nmadd => F.fma(env, a ^ F.sign_bit, b, c ^ F.sign_bit),
+    };
+    writeFloat(F, hart, d.rd, answer);
+}
+
+const Compare = enum { eq, lt, le };
+
+fn compare(comptime F: type, hart: *Hart, d: decode.Decoded, env: *float.Env, kind: Compare) void {
+    const a = readFloat(F, hart, d.rs1);
+    const b = readFloat(F, hart, d.rs2);
+    hart.set(d.rd, bool64(switch (kind) {
+        .eq => F.eq(env, a, b),
+        .lt => F.lt(env, a, b),
+        .le => F.le(env, a, b),
+    }));
+}
+
+const Pick = enum { min, max, copy, flip, xor };
+
+fn pick(comptime F: type, hart: *Hart, d: decode.Decoded, env: *float.Env, kind: Pick) void {
+    const a = readFloat(F, hart, d.rs1);
+    const b = readFloat(F, hart, d.rs2);
+    writeFloat(F, hart, d.rd, switch (kind) {
+        .min => F.min(env, a, b),
+        .max => F.max(env, a, b),
+        .copy => F.signInject(a, b, .copy),
+        .flip => F.signInject(a, b, .flip),
+        .xor => F.signInject(a, b, .xor),
+    });
+}
+
+/// A float converted to an integer. A word result is sign extended, whether it is signed or not.
+fn toInteger(comptime F: type, comptime Int: type, hart: *Hart, d: decode.Decoded, word: u32, env: *float.Env) Hart.Trapped!void {
+    env.rm = try rounding(hart, d, word);
+    const value = F.toInt(env, Int, readFloat(F, hart, d.rs1));
+    const extended: u64 = switch (Int) {
+        i32 => sext32(@bitCast(value)),
+        u32 => sext32(value),
+        i64 => @bitCast(value),
+        else => value,
+    };
+    hart.set(d.rd, extended);
+}
+
+fn fromInteger(comptime F: type, comptime Int: type, hart: *Hart, d: decode.Decoded, word: u32, env: *float.Env) Hart.Trapped!void {
+    env.rm = try rounding(hart, d, word);
+    const source = hart.get(d.rs1);
+    const value: Int = switch (Int) {
+        i32 => @bitCast(low32(source)),
+        u32 => low32(source),
+        i64 => signed(source),
+        else => source,
+    };
+    writeFloat(F, hart, d.rd, F.fromInt(env, Int, value));
+}
+
+/// The F and D instructions. Every one of them is illegal while `FS` is clear, and one that
+/// raises a flag leaves `FS` dirty because it changed `fcsr`.
+fn floating(hart: *Hart, d: decode.Decoded, word: u32) Hart.Trapped!void {
+    if (!hart.floatOn()) return illegal(hart, word);
+    const imm: u64 = @bitCast(d.imm);
+    const address = hart.get(d.rs1) +% imm;
+    var env: float.Env = .{};
+
+    switch (d.op) {
+        .flw => writeFloat(Single, hart, d.rd, low32(try hart.load(address, .word, false))),
+        .fld => writeFloat(Double, hart, d.rd, try hart.load(address, .double, false)),
+        .fsw => try hart.store(address, .word, hart.f[d.rs2]),
+        .fsd => try hart.store(address, .double, hart.f[d.rs2]),
+
+        .fadd_s => try arithmetic(Single, hart, d, word, &env, .add),
+        .fsub_s => try arithmetic(Single, hart, d, word, &env, .sub),
+        .fmul_s => try arithmetic(Single, hart, d, word, &env, .mul),
+        .fdiv_s => try arithmetic(Single, hart, d, word, &env, .div),
+        .fsqrt_s => try arithmetic(Single, hart, d, word, &env, .sqrt),
+        .fmadd_s => try arithmetic(Single, hart, d, word, &env, .madd),
+        .fmsub_s => try arithmetic(Single, hart, d, word, &env, .msub),
+        .fnmsub_s => try arithmetic(Single, hart, d, word, &env, .nmsub),
+        .fnmadd_s => try arithmetic(Single, hart, d, word, &env, .nmadd),
+        .fadd_d => try arithmetic(Double, hart, d, word, &env, .add),
+        .fsub_d => try arithmetic(Double, hart, d, word, &env, .sub),
+        .fmul_d => try arithmetic(Double, hart, d, word, &env, .mul),
+        .fdiv_d => try arithmetic(Double, hart, d, word, &env, .div),
+        .fsqrt_d => try arithmetic(Double, hart, d, word, &env, .sqrt),
+        .fmadd_d => try arithmetic(Double, hart, d, word, &env, .madd),
+        .fmsub_d => try arithmetic(Double, hart, d, word, &env, .msub),
+        .fnmsub_d => try arithmetic(Double, hart, d, word, &env, .nmsub),
+        .fnmadd_d => try arithmetic(Double, hart, d, word, &env, .nmadd),
+
+        .fsgnj_s => pick(Single, hart, d, &env, .copy),
+        .fsgnjn_s => pick(Single, hart, d, &env, .flip),
+        .fsgnjx_s => pick(Single, hart, d, &env, .xor),
+        .fmin_s => pick(Single, hart, d, &env, .min),
+        .fmax_s => pick(Single, hart, d, &env, .max),
+        .fsgnj_d => pick(Double, hart, d, &env, .copy),
+        .fsgnjn_d => pick(Double, hart, d, &env, .flip),
+        .fsgnjx_d => pick(Double, hart, d, &env, .xor),
+        .fmin_d => pick(Double, hart, d, &env, .min),
+        .fmax_d => pick(Double, hart, d, &env, .max),
+
+        .feq_s => compare(Single, hart, d, &env, .eq),
+        .flt_s => compare(Single, hart, d, &env, .lt),
+        .fle_s => compare(Single, hart, d, &env, .le),
+        .feq_d => compare(Double, hart, d, &env, .eq),
+        .flt_d => compare(Double, hart, d, &env, .lt),
+        .fle_d => compare(Double, hart, d, &env, .le),
+
+        .fclass_s => hart.set(d.rd, Single.classify(readFloat(Single, hart, d.rs1))),
+        .fclass_d => hart.set(d.rd, Double.classify(hart.f[d.rs1])),
+
+        .fcvt_w_s => try toInteger(Single, i32, hart, d, word, &env),
+        .fcvt_wu_s => try toInteger(Single, u32, hart, d, word, &env),
+        .fcvt_l_s => try toInteger(Single, i64, hart, d, word, &env),
+        .fcvt_lu_s => try toInteger(Single, u64, hart, d, word, &env),
+        .fcvt_w_d => try toInteger(Double, i32, hart, d, word, &env),
+        .fcvt_wu_d => try toInteger(Double, u32, hart, d, word, &env),
+        .fcvt_l_d => try toInteger(Double, i64, hart, d, word, &env),
+        .fcvt_lu_d => try toInteger(Double, u64, hart, d, word, &env),
+
+        .fcvt_s_w => try fromInteger(Single, i32, hart, d, word, &env),
+        .fcvt_s_wu => try fromInteger(Single, u32, hart, d, word, &env),
+        .fcvt_s_l => try fromInteger(Single, i64, hart, d, word, &env),
+        .fcvt_s_lu => try fromInteger(Single, u64, hart, d, word, &env),
+        .fcvt_d_w => try fromInteger(Double, i32, hart, d, word, &env),
+        .fcvt_d_wu => try fromInteger(Double, u32, hart, d, word, &env),
+        .fcvt_d_l => try fromInteger(Double, i64, hart, d, word, &env),
+        .fcvt_d_lu => try fromInteger(Double, u64, hart, d, word, &env),
+
+        .fcvt_s_d => {
+            env.rm = try rounding(hart, d, word);
+            writeFloat(Single, hart, d.rd, Single.from(&env, Double, hart.f[d.rs1]));
+        },
+        // A single is always exact in a double, so the mode is never used.
+        .fcvt_d_s => writeFloat(Double, hart, d.rd, Double.from(&env, Single, readFloat(Single, hart, d.rs1))),
+
+        // A move does not look at the boxing. The bits go as they are.
+        .fmv_x_w => hart.set(d.rd, sext32(low32(hart.f[d.rs1]))),
+        .fmv_x_d => hart.set(d.rd, hart.f[d.rs1]),
+        .fmv_w_x => writeFloat(Single, hart, d.rd, low32(hart.get(d.rs1))),
+        .fmv_d_x => writeFloat(Double, hart, d.rd, hart.get(d.rs1)),
+
+        else => unreachable,
+    }
+
+    if (env.flags != 0) {
+        hart.fcsr |= @intCast(env.flags);
+        hart.mstatus |= Hart.status.fs_dirty;
+    }
 }
 
 const Rig = Hart.Rig;
@@ -1216,7 +1467,7 @@ test "a trap costs the simple cycle count and retires nothing" {
     try testing.expectEqual(@as(u64, 0), hart.instret);
 }
 
-test "every float instruction traps as illegal with its word" {
+test "every float instruction traps as illegal with its word while FS is clear" {
     var rig: Rig = .{};
     rig.init();
     const hart = &rig.hart;
@@ -1229,4 +1480,555 @@ test "every float instruction traps as illegal with its word" {
         try testing.expectEqual(@as(u64, word), hart.mtval);
     }
     try testing.expectEqual(@as(u64, 0), hart.instret);
+}
+
+/// One instruction for each F and D operation, written as a program from `asm/fpset.s`. It sets
+/// `FS` to initial itself, stores ninety nine results from `0x80001000` and ends on a `wfi`.
+const fpset = [_]u8{
+    0x37, 0x04, 0x08, 0x00, 0x13, 0x04, 0x14, 0x00, 0x13, 0x14, 0xc4, 0x00, 0xb7, 0x14, 0x00, 0x40,
+    0x93, 0x94, 0x14, 0x00, 0xb7, 0x22, 0x00, 0x00, 0x73, 0xa0, 0x02, 0x30, 0xb7, 0x0f, 0xc0, 0x3f,
+    0x53, 0x80, 0x0f, 0xf0, 0xb7, 0x0f, 0x20, 0x40, 0xd3, 0x80, 0x0f, 0xf0, 0x53, 0x71, 0x10, 0x00,
+    0x27, 0x30, 0x24, 0x00, 0x53, 0x71, 0x10, 0x08, 0x27, 0x34, 0x24, 0x00, 0x53, 0x71, 0x10, 0x10,
+    0x27, 0x38, 0x24, 0x00, 0x53, 0xf1, 0x00, 0x18, 0x27, 0x3c, 0x24, 0x00, 0xb7, 0x0f, 0x80, 0x40,
+    0xd3, 0x81, 0x0f, 0xf0, 0x53, 0xf1, 0x01, 0x58, 0x27, 0x30, 0x24, 0x02, 0x43, 0x71, 0x10, 0x00,
+    0x27, 0x34, 0x24, 0x02, 0x47, 0x71, 0x10, 0x00, 0x27, 0x38, 0x24, 0x02, 0x4b, 0x71, 0x10, 0x00,
+    0x27, 0x3c, 0x24, 0x02, 0x4f, 0x71, 0x10, 0x00, 0x27, 0x30, 0x24, 0x04, 0x53, 0x01, 0x10, 0x28,
+    0x27, 0x34, 0x24, 0x04, 0x53, 0x11, 0x10, 0x28, 0x27, 0x38, 0x24, 0x04, 0x53, 0x92, 0x10, 0x20,
+    0x53, 0x81, 0x40, 0x20, 0x27, 0x3c, 0x24, 0x04, 0x53, 0x11, 0x40, 0x20, 0x27, 0x30, 0x24, 0x06,
+    0x53, 0x21, 0x42, 0x20, 0x27, 0x34, 0x24, 0x06, 0x53, 0x21, 0x40, 0x20, 0x27, 0x38, 0x24, 0x06,
+    0x53, 0x23, 0x00, 0xa0, 0x23, 0x3c, 0x64, 0x06, 0x53, 0x13, 0x10, 0xa0, 0x23, 0x30, 0x64, 0x08,
+    0x53, 0x83, 0x00, 0xa0, 0x23, 0x34, 0x64, 0x08, 0x53, 0x93, 0x00, 0xa0, 0x23, 0x38, 0x64, 0x08,
+    0x53, 0x13, 0x00, 0xe0, 0x23, 0x3c, 0x64, 0x08, 0x93, 0x0f, 0x10, 0x00, 0x93, 0x9f, 0xff, 0x01,
+    0xd3, 0x82, 0x0f, 0xf0, 0x53, 0x93, 0x02, 0xe0, 0x23, 0x30, 0x64, 0x0a, 0x93, 0x0f, 0xf0, 0x1f,
+    0x93, 0x9f, 0x7f, 0x01, 0xd3, 0x82, 0x0f, 0xf0, 0x53, 0x93, 0x02, 0xe0, 0x23, 0x34, 0x64, 0x0a,
+    0xb7, 0x0f, 0x80, 0x7f, 0x93, 0x8f, 0x1f, 0x00, 0xd3, 0x82, 0x0f, 0xf0, 0x53, 0x93, 0x02, 0xe0,
+    0x23, 0x38, 0x64, 0x0a, 0xb7, 0x0f, 0xc0, 0x7f, 0xd3, 0x82, 0x0f, 0xf0, 0x53, 0x93, 0x02, 0xe0,
+    0x23, 0x3c, 0x64, 0x0a, 0x93, 0x0f, 0x10, 0x00, 0xd3, 0x82, 0x0f, 0xf0, 0x53, 0x93, 0x02, 0xe0,
+    0x23, 0x30, 0x64, 0x0c, 0x53, 0x13, 0x02, 0xc0, 0x23, 0x34, 0x64, 0x0c, 0x53, 0x03, 0x02, 0xc0,
+    0x23, 0x38, 0x64, 0x0c, 0x53, 0x23, 0x02, 0xc0, 0x23, 0x3c, 0x64, 0x0c, 0x53, 0x33, 0x02, 0xc0,
+    0x23, 0x30, 0x64, 0x0e, 0x53, 0x43, 0x02, 0xc0, 0x23, 0x34, 0x64, 0x0e, 0x53, 0x13, 0x12, 0xc0,
+    0x23, 0x38, 0x64, 0x0e, 0xb7, 0x0f, 0x80, 0x62, 0x53, 0x8e, 0x0f, 0xf0, 0x53, 0x13, 0x2e, 0xc0,
+    0x23, 0x3c, 0x64, 0x0e, 0x53, 0x13, 0x3e, 0xc0, 0x23, 0x30, 0x64, 0x10, 0x53, 0x13, 0x0e, 0xc0,
+    0x23, 0x34, 0x64, 0x10, 0x53, 0x13, 0x1e, 0xc0, 0x23, 0x38, 0x64, 0x10, 0x93, 0x0f, 0xf0, 0x1f,
+    0x93, 0x9f, 0x7f, 0x01, 0xd3, 0x8e, 0x0f, 0xf0, 0x53, 0x93, 0x2e, 0xc0, 0x23, 0x3c, 0x64, 0x10,
+    0x53, 0x93, 0x0e, 0xc0, 0x23, 0x30, 0x64, 0x12, 0x73, 0x23, 0x10, 0x00, 0x23, 0x34, 0x64, 0x12,
+    0x73, 0x10, 0x10, 0x00, 0x37, 0x03, 0x00, 0x80, 0x1b, 0x03, 0xf3, 0xff, 0x53, 0x71, 0x03, 0xd0,
+    0x27, 0x38, 0x24, 0x12, 0x13, 0x03, 0xb0, 0xff, 0x53, 0x01, 0x03, 0xd2, 0x27, 0x3c, 0x24, 0x12,
+    0x13, 0x03, 0xf0, 0xff, 0x53, 0x01, 0x13, 0xd2, 0x27, 0x30, 0x24, 0x14, 0x53, 0x71, 0x13, 0xd0,
+    0x27, 0x34, 0x24, 0x14, 0x53, 0x71, 0x33, 0xd0, 0x27, 0x38, 0x24, 0x14, 0x53, 0x71, 0x23, 0xd2,
+    0x27, 0x3c, 0x24, 0x14, 0x53, 0x71, 0x33, 0xd2, 0x27, 0x30, 0x24, 0x16, 0x73, 0x23, 0x10, 0x00,
+    0x23, 0x34, 0x64, 0x16, 0x73, 0x10, 0x10, 0x00, 0x53, 0x03, 0x02, 0xe0, 0x23, 0x38, 0x64, 0x16,
+    0x37, 0x03, 0x80, 0x3f, 0x53, 0x01, 0x03, 0xf0, 0x27, 0x3c, 0x24, 0x16, 0x37, 0x93, 0x44, 0x00,
+    0x13, 0x03, 0xd3, 0x8c, 0x13, 0x13, 0xe3, 0x00, 0x13, 0x03, 0x53, 0x45, 0x13, 0x13, 0xc3, 0x00,
+    0x13, 0x03, 0x73, 0x66, 0x13, 0x13, 0xc3, 0x00, 0x13, 0x03, 0x83, 0x78, 0x53, 0x01, 0x03, 0xf2,
+    0xd3, 0x03, 0x01, 0xe2, 0x23, 0x30, 0x74, 0x18, 0xd3, 0x03, 0x01, 0xe0, 0x23, 0x34, 0x74, 0x18,
+    0x37, 0x03, 0x80, 0x3f, 0x53, 0x01, 0x03, 0xf2, 0xd3, 0x71, 0x21, 0x00, 0x27, 0x38, 0x34, 0x18,
+    0xd3, 0x13, 0x01, 0xe0, 0x23, 0x3c, 0x74, 0x18, 0x73, 0x23, 0x10, 0x00, 0x23, 0x30, 0x64, 0x1a,
+    0x73, 0x10, 0x10, 0x00, 0xd3, 0x01, 0x21, 0x20, 0x27, 0x34, 0x34, 0x1a, 0xb7, 0x0f, 0x80, 0x3f,
+    0x53, 0x81, 0x0f, 0xf0, 0xb7, 0x0f, 0x80, 0x30, 0xd3, 0x81, 0x0f, 0xf0, 0xd3, 0x72, 0x31, 0x00,
+    0x27, 0x38, 0x54, 0x1a, 0x73, 0x23, 0x10, 0x00, 0x23, 0x3c, 0x64, 0x1a, 0x73, 0x10, 0x10, 0x00,
+    0x73, 0xd0, 0x21, 0x00, 0xd3, 0x72, 0x31, 0x00, 0x27, 0x30, 0x54, 0x1c, 0x73, 0x23, 0x20, 0x00,
+    0x23, 0x34, 0x64, 0x1c, 0x73, 0x23, 0x30, 0x00, 0x23, 0x38, 0x64, 0x1c, 0xd3, 0x12, 0x31, 0x00,
+    0x27, 0x3c, 0x54, 0x1c, 0x73, 0x50, 0x21, 0x00, 0xd3, 0x72, 0x31, 0x08, 0x27, 0x30, 0x54, 0x1e,
+    0x73, 0x10, 0x30, 0x00, 0xb7, 0x0f, 0x80, 0x7f, 0x93, 0x8f, 0xff, 0xff, 0x53, 0x81, 0x0f, 0xf0,
+    0xd3, 0x72, 0x21, 0x00, 0x27, 0x34, 0x54, 0x1e, 0x73, 0x23, 0x10, 0x00, 0x23, 0x38, 0x64, 0x1e,
+    0x73, 0x10, 0x10, 0x00, 0xb7, 0x0f, 0x80, 0x3f, 0xd3, 0x81, 0x0f, 0xf0, 0x53, 0x03, 0x00, 0xf0,
+    0xd3, 0xf2, 0x61, 0x18, 0x27, 0x3c, 0x54, 0x1e, 0x73, 0x23, 0x10, 0x00, 0x23, 0x30, 0x64, 0x20,
+    0x73, 0x10, 0x10, 0x00, 0xd3, 0x72, 0x63, 0x18, 0x27, 0x34, 0x54, 0x20, 0x73, 0x23, 0x10, 0x00,
+    0x23, 0x38, 0x64, 0x20, 0x73, 0x10, 0x10, 0x00, 0x93, 0x0f, 0x10, 0x00, 0x53, 0x81, 0x0f, 0xf0,
+    0xb7, 0x0f, 0x00, 0x3f, 0xd3, 0x81, 0x0f, 0xf0, 0xd3, 0x72, 0x31, 0x10, 0x27, 0x3c, 0x54, 0x20,
+    0x73, 0x23, 0x10, 0x00, 0x23, 0x30, 0x64, 0x22, 0x73, 0x10, 0x10, 0x00, 0xd3, 0x32, 0x31, 0x10,
+    0x27, 0x34, 0x54, 0x22, 0x73, 0x10, 0x10, 0x00, 0xb7, 0x0f, 0x80, 0x7f, 0x93, 0x8f, 0x1f, 0x00,
+    0x53, 0x81, 0x0f, 0xf0, 0xb7, 0x0f, 0x80, 0x3f, 0xd3, 0x81, 0x0f, 0xf0, 0xd3, 0x02, 0x31, 0x28,
+    0x27, 0x38, 0x54, 0x22, 0x73, 0x23, 0x10, 0x00, 0x23, 0x3c, 0x64, 0x22, 0x73, 0x10, 0x10, 0x00,
+    0xb7, 0x0f, 0xc0, 0x7f, 0x53, 0x81, 0x0f, 0xf0, 0x53, 0x23, 0x21, 0xa0, 0x23, 0x30, 0x64, 0x24,
+    0x73, 0x23, 0x10, 0x00, 0x23, 0x34, 0x64, 0x24, 0x73, 0x10, 0x10, 0x00, 0x53, 0x13, 0x31, 0xa0,
+    0x23, 0x38, 0x64, 0x24, 0x73, 0x23, 0x10, 0x00, 0x23, 0x3c, 0x64, 0x24, 0x73, 0x10, 0x10, 0x00,
+    0xd3, 0x02, 0x31, 0x28, 0x27, 0x38, 0x54, 0x26, 0x93, 0x0f, 0x10, 0x00, 0x93, 0x9f, 0xff, 0x01,
+    0x53, 0x81, 0x0f, 0xf0, 0x53, 0x03, 0x00, 0xf0, 0xd3, 0x02, 0x23, 0x28, 0x27, 0x30, 0x54, 0x26,
+    0xd3, 0x12, 0x61, 0x28, 0x27, 0x34, 0x54, 0x26, 0x93, 0x0f, 0xf0, 0x7f, 0x93, 0x9f, 0x3f, 0x03,
+    0x53, 0x80, 0x0f, 0xf2, 0xb7, 0x1f, 0x00, 0x01, 0x93, 0x9f, 0x6f, 0x02, 0xd3, 0x80, 0x0f, 0xf2,
+    0x53, 0x71, 0x10, 0x02, 0x27, 0x3c, 0x24, 0x26, 0x53, 0x71, 0x10, 0x12, 0x27, 0x30, 0x24, 0x28,
+    0x93, 0x0f, 0xf0, 0x3f, 0x93, 0x9f, 0x4f, 0x03, 0x53, 0x81, 0x0f, 0xf2, 0xb7, 0x1f, 0x80, 0x00,
+    0x93, 0x9f, 0x7f, 0x02, 0xd3, 0x81, 0x0f, 0xf2, 0x53, 0x72, 0x31, 0x1a, 0x27, 0x34, 0x44, 0x28,
+    0x93, 0x0f, 0x10, 0x00, 0x93, 0x9f, 0xef, 0x03, 0xd3, 0x82, 0x0f, 0xf2, 0xd3, 0xf2, 0x02, 0x5a,
+    0x27, 0x38, 0x54, 0x28, 0xc3, 0x72, 0x10, 0x02, 0x27, 0x3c, 0x54, 0x28, 0xd3, 0x72, 0x12, 0x40,
+    0x27, 0x30, 0x54, 0x2a, 0xb7, 0x0f, 0xc0, 0x3f, 0xd3, 0x83, 0x0f, 0xf0, 0x53, 0x83, 0x03, 0x42,
+    0x27, 0x34, 0x64, 0x2a, 0x53, 0x83, 0x00, 0xc2, 0x23, 0x38, 0x64, 0x2a, 0x53, 0xb3, 0x20, 0xc2,
+    0x23, 0x3c, 0x64, 0x2a, 0x53, 0x13, 0x10, 0xa2, 0x23, 0x30, 0x64, 0x2c, 0x53, 0x83, 0x00, 0xa2,
+    0x23, 0x34, 0x64, 0x2c, 0x53, 0x13, 0x00, 0xe2, 0x23, 0x38, 0x64, 0x2c, 0xd3, 0x02, 0x10, 0x2a,
+    0x27, 0x3c, 0x54, 0x2c, 0xd3, 0x12, 0x10, 0x2a, 0x27, 0x30, 0x54, 0x2e, 0x13, 0x03, 0xf0, 0x7f,
+    0x13, 0x13, 0x33, 0x03, 0x23, 0xb0, 0x64, 0x00, 0x07, 0xb1, 0x04, 0x00, 0x27, 0x34, 0x24, 0x2e,
+    0x07, 0xa1, 0x44, 0x00, 0x27, 0x38, 0x24, 0x2e, 0x07, 0xa1, 0x04, 0x00, 0x27, 0x3c, 0x24, 0x2e,
+    0xb7, 0x13, 0x11, 0x01, 0x93, 0x83, 0x13, 0x11, 0x93, 0x93, 0xc3, 0x00, 0x93, 0x83, 0x13, 0x11,
+    0x93, 0x93, 0xc3, 0x00, 0x93, 0x83, 0x13, 0x11, 0x93, 0x93, 0xc3, 0x00, 0x93, 0x83, 0x13, 0x11,
+    0x23, 0xb4, 0x74, 0x00, 0x27, 0xa4, 0x74, 0x00, 0x03, 0xb3, 0x84, 0x00, 0x23, 0x30, 0x64, 0x30,
+    0x27, 0xb8, 0x04, 0x00, 0x03, 0xb3, 0x04, 0x01, 0x23, 0x34, 0x64, 0x30, 0x73, 0x23, 0x00, 0x30,
+    0x23, 0x38, 0x64, 0x30, 0x73, 0x00, 0x50, 0x10,
+};
+
+/// The words of `asm/fpunit.s`, one instruction each, in the order of the file. `s0` is the data
+/// address and `ft0` and `ft1` hold the operands.
+const fp_word = struct {
+    const flw = 0;
+    const fsw = 1;
+    const fld = 2;
+    const fsd = 3;
+    const fadd_s_dynamic = 4;
+    const fclass_s = 5;
+    const fclass_d = 6;
+    const read_fflags = 7;
+    const read_frm = 8;
+    const read_fcsr = 9;
+    const write_fcsr = 10;
+    const write_frm = 11;
+    const write_fflags = 12;
+    const fmv_x_d = 13;
+    const feq_s = 14;
+    const flw_misaligned = 15;
+    const fsd_misaligned = 16;
+    const fadd_s_rtz = 17;
+    const fmv_d_x = 18;
+    const read_fcsr_only = 19;
+    const fsgnj_d = 20;
+};
+
+const fp_words = [_]u32{
+    0x00042087, 0x00142027, 0x00043087, 0x00143027, 0x00107153, 0xe00092d3, 0xe20092d3, 0x00102373,
+    0x00202373, 0x00302373, 0x00329073, 0x00229073, 0x00129073, 0xe2008353, 0xa0102353, 0x00242087,
+    0x00143227, 0x00101153, 0xf20280d3, 0x00302373, 0x22100153,
+};
+
+fn fpRig(rig: *Rig) *Hart {
+    rig.init();
+    loadWords(rig, &fp_words);
+    rig.hart.set(8, data);
+    rig.hart.mtvec = platform.ram_base + 0x800;
+    return &rig.hart;
+}
+
+const fs_initial: u64 = 1 << 13;
+const fs_clean: u64 = 2 << 13;
+
+test "the float program gives each operation the value the specification gives" {
+    var rig: Rig = .{};
+    rig.init();
+    const hart = &rig.hart;
+    const base = platform.ram_base;
+    const results = base + 0x1000;
+    load(&rig, &fpset);
+    const wfi_at = base + fpset.len - 4;
+
+    // FS starts clear, and the program sets it itself.
+    try testing.expectEqual(@as(u64, 0), hart.mstatus & Hart.status.fs);
+    var steps: usize = 0;
+    while (hart.pc != wfi_at) : (steps += 1) {
+        try testing.expectEqual(@as(Stepped, .ran), step(hart));
+        try std.testing.expect(steps < 2000);
+    }
+
+    // Each entry is a result number and the value it holds. A single in a float register has
+    // ones in its upper half, so every single result starts with 0xffffffff.
+    const expected = [_]struct { index: u64, want: u64 }{
+        // 1.5 and 2.5: the sum, the difference, the product, 2.5 / 1.5 rounded to a single
+        // (the quotient 1.6666... is 0x3fd55555 plus a third of a unit, which rounds down), the
+        // root of four, and the four fused forms with 1.5 as the addend: 5.25, 2.25, -2.25, -5.25.
+        .{ .index = 0, .want = 0xffff_ffff_4080_0000 },
+        .{ .index = 1, .want = 0xffff_ffff_bf80_0000 },
+        .{ .index = 2, .want = 0xffff_ffff_4070_0000 },
+        .{ .index = 3, .want = 0xffff_ffff_3fd5_5555 },
+        .{ .index = 4, .want = 0xffff_ffff_4000_0000 },
+        .{ .index = 5, .want = 0xffff_ffff_40a8_0000 },
+        .{ .index = 6, .want = 0xffff_ffff_4010_0000 },
+        .{ .index = 7, .want = 0xffff_ffff_c010_0000 },
+        .{ .index = 8, .want = 0xffff_ffff_c0a8_0000 },
+        // The minimum and maximum, then the three sign injections and the absolute value.
+        .{ .index = 9, .want = 0xffff_ffff_3fc0_0000 },
+        .{ .index = 10, .want = 0xffff_ffff_4020_0000 },
+        .{ .index = 11, .want = 0xffff_ffff_c020_0000 },
+        .{ .index = 12, .want = 0xffff_ffff_3fc0_0000 },
+        .{ .index = 13, .want = 0xffff_ffff_4020_0000 },
+        .{ .index = 14, .want = 0xffff_ffff_bfc0_0000 },
+        // feq, flt, fle and flt again.
+        .{ .index = 15, .want = 1 },
+        .{ .index = 16, .want = 1 },
+        .{ .index = 17, .want = 0 },
+        .{ .index = 18, .want = 0 },
+        // fclass of 1.5, minus zero, minus infinity, a signaling NaN, a quiet NaN and the
+        // smallest subnormal: bits 6, 3, 0, 8, 9 and 5.
+        .{ .index = 19, .want = 1 << 6 },
+        .{ .index = 20, .want = 1 << 3 },
+        .{ .index = 21, .want = 1 << 0 },
+        .{ .index = 22, .want = 1 << 8 },
+        .{ .index = 23, .want = 1 << 9 },
+        .{ .index = 24, .want = 1 << 5 },
+        // minus 2.5 to a word by toward zero, to nearest even, down, up and to nearest away. A
+        // tie goes to the even number, so -2, then -2 and -3 and -2 and -3.
+        .{ .index = 25, .want = 0xffff_ffff_ffff_fffe },
+        .{ .index = 26, .want = 0xffff_ffff_ffff_fffe },
+        .{ .index = 27, .want = 0xffff_ffff_ffff_fffd },
+        .{ .index = 28, .want = 0xffff_ffff_ffff_fffe },
+        .{ .index = 29, .want = 0xffff_ffff_ffff_fffd },
+        // A negative number as an unsigned word gives zero. Two to the seventy saturates each of
+        // the four integer forms, and a word result is sign extended even when it is unsigned.
+        // Minus infinity saturates low.
+        .{ .index = 30, .want = 0 },
+        .{ .index = 31, .want = 0x7fff_ffff_ffff_ffff },
+        .{ .index = 32, .want = 0xffff_ffff_ffff_ffff },
+        .{ .index = 33, .want = 0x0000_0000_7fff_ffff },
+        .{ .index = 34, .want = 0xffff_ffff_ffff_ffff },
+        .{ .index = 35, .want = 0x8000_0000_0000_0000 },
+        .{ .index = 36, .want = 0xffff_ffff_8000_0000 },
+        // The flags so far: inexact from the quotient and the ties, invalid from the saturations.
+        .{ .index = 37, .want = 0x11 },
+        // 2^31 - 1 as a single rounds up to 2^31. Minus five and 2^32 - 1 as doubles are exact in
+        // a double, which is wider than both. 2^32 - 1 and 2^64 - 1 as singles round up to 2^32
+        // and 2^64, minus one and 2^64 - 1 as doubles are minus one and 2^64.
+        .{ .index = 38, .want = 0xffff_ffff_4f00_0000 },
+        .{ .index = 39, .want = 0xc014_0000_0000_0000 },
+        .{ .index = 40, .want = 0x41ef_ffff_ffe0_0000 },
+        .{ .index = 41, .want = 0xffff_ffff_4f80_0000 },
+        .{ .index = 42, .want = 0xffff_ffff_5f80_0000 },
+        .{ .index = 43, .want = 0xbff0_0000_0000_0000 },
+        .{ .index = 44, .want = 0x43f0_0000_0000_0000 },
+        .{ .index = 45, .want = 0x01 },
+        // fmv.x.w sign extends the low half. fmv.w.x boxes. fmv.x.d, and fmv.x.w of a register
+        // that holds no box, move the bits.
+        .{ .index = 46, .want = 0xffff_ffff_c020_0000 },
+        .{ .index = 47, .want = 0xffff_ffff_3f80_0000 },
+        .{ .index = 48, .want = 0x1122_3344_5566_7788 },
+        .{ .index = 49, .want = 0x0000_0000_5566_7788 },
+        // A single with no box is a quiet NaN to an arithmetic operation, to fclass and to a sign
+        // injection, and reading it raises no flag.
+        .{ .index = 50, .want = 0xffff_ffff_7fc0_0000 },
+        .{ .index = 51, .want = 1 << 9 },
+        .{ .index = 52, .want = 0 },
+        .{ .index = 53, .want = 0xffff_ffff_7fc0_0000 },
+        // One plus 2^-30 rounds to one by default and sets inexact. With frm up it is the next
+        // single, and frm and fcsr read back. An explicit toward zero beats frm.
+        .{ .index = 54, .want = 0xffff_ffff_3f80_0000 },
+        .{ .index = 55, .want = 0x01 },
+        .{ .index = 56, .want = 0xffff_ffff_3f80_0001 },
+        .{ .index = 57, .want = 3 },
+        .{ .index = 58, .want = (3 << 5) | 1 },
+        .{ .index = 59, .want = 0xffff_ffff_3f80_0000 },
+        // One minus 2^-30 with frm down is the single below one.
+        .{ .index = 60, .want = 0xffff_ffff_3f7f_ffff },
+        // The largest single twice is infinity with overflow and inexact. One over zero is
+        // infinity with divide by zero. Zero over zero is the canonical NaN with invalid.
+        .{ .index = 61, .want = 0xffff_ffff_7f80_0000 },
+        .{ .index = 62, .want = 0x05 },
+        .{ .index = 63, .want = 0xffff_ffff_7f80_0000 },
+        .{ .index = 64, .want = 0x08 },
+        .{ .index = 65, .want = 0xffff_ffff_7fc0_0000 },
+        .{ .index = 66, .want = 0x10 },
+        // The smallest subnormal times a half is a tie that goes to zero, with underflow and
+        // inexact. Rounded up it is the smallest subnormal again.
+        .{ .index = 67, .want = 0xffff_ffff_0000_0000 },
+        .{ .index = 68, .want = 0x03 },
+        .{ .index = 69, .want = 0xffff_ffff_0000_0001 },
+        // A signaling NaN beside one loses to the number and raises invalid.
+        .{ .index = 70, .want = 0xffff_ffff_3f80_0000 },
+        .{ .index = 71, .want = 0x10 },
+        // A quiet NaN is equal to nothing and raises nothing for feq, and flt raises invalid.
+        .{ .index = 72, .want = 0 },
+        .{ .index = 73, .want = 0 },
+        .{ .index = 74, .want = 0 },
+        .{ .index = 75, .want = 0x10 },
+        // The minimum of the two zeros is minus zero, the maximum is plus zero.
+        .{ .index = 76, .want = 0xffff_ffff_8000_0000 },
+        .{ .index = 77, .want = 0xffff_ffff_0000_0000 },
+        .{ .index = 78, .want = 0xffff_ffff_3f80_0000 },
+        // Doubles: 4, 3.75, a third, the root of two, 5.25, a third as a single, 1.5 widened.
+        .{ .index = 79, .want = 0x4010_0000_0000_0000 },
+        .{ .index = 80, .want = 0x400e_0000_0000_0000 },
+        .{ .index = 81, .want = 0x3fd5_5555_5555_5555 },
+        .{ .index = 82, .want = 0x3ff6_a09e_667f_3bcd },
+        .{ .index = 83, .want = 0x4015_0000_0000_0000 },
+        .{ .index = 84, .want = 0xffff_ffff_3eaa_aaab },
+        .{ .index = 85, .want = 0x3ff8_0000_0000_0000 },
+        // 2.5 to nearest even is 2 and rounded up is 3. Then flt, fle, fclass, min and max.
+        .{ .index = 86, .want = 2 },
+        .{ .index = 87, .want = 3 },
+        .{ .index = 88, .want = 1 },
+        .{ .index = 89, .want = 0 },
+        .{ .index = 90, .want = 1 << 6 },
+        .{ .index = 91, .want = 0x3ff8_0000_0000_0000 },
+        .{ .index = 92, .want = 0x4004_0000_0000_0000 },
+        // fld reads eight bytes. flw of the upper word and of the lower word of 1.5 as a double.
+        // fsw writes four bytes and leaves the other four. fsd writes eight.
+        .{ .index = 93, .want = 0x3ff8_0000_0000_0000 },
+        .{ .index = 94, .want = 0xffff_ffff_3ff8_0000 },
+        .{ .index = 95, .want = 0xffff_ffff_0000_0000 },
+        .{ .index = 96, .want = 0x1111_1111_3fc0_0000 },
+        .{ .index = 97, .want = 0x3ff8_0000_0000_0000 },
+    };
+    for (expected) |entry| {
+        testing.expectEqual(entry.want, result(&rig, results, entry.index)) catch |err| {
+            std.debug.print("result {d}\n", .{entry.index});
+            return err;
+        };
+    }
+
+    // The last result is mstatus: FS is dirty, and SD at the top says so.
+    const status = result(&rig, results, 98);
+    try testing.expectEqual(Hart.status.fs_dirty, status & Hart.status.fs);
+    try testing.expectEqual(Hart.status.sd, status & Hart.status.sd);
+}
+
+test "every float instruction is illegal while FS is clear, and a CSR access to fcsr is too" {
+    var rig: Rig = .{};
+    const hart = fpRig(&rig);
+
+    for (0..fp_words.len) |index| {
+        // A word that faults for another reason, and one that is a CSR write, would also stop.
+        hart.mstatus = 0;
+        try testing.expectEqual(Stepped{ .trapped = .illegal_instruction }, stepOne(&rig, index));
+        try testing.expectEqual(@as(u64, fp_words[index]), hart.mtval);
+        try testing.expectEqual(@as(u64, platform.ram_base + 4 * index), hart.mepc);
+    }
+    try testing.expectEqual(@as(u64, 0), hart.instret);
+    try testing.expectEqual(@as(u8, 0), hart.fcsr);
+    try testing.expectEqual(@as(u64, 0), rig.bus.read(data, .double));
+}
+
+test "a float register write leaves FS dirty from initial and from clean, and a read leaves it alone" {
+    var rig: Rig = .{};
+    const hart = fpRig(&rig);
+
+    for ([_]u64{ fs_initial, fs_clean }) |before| {
+        hart.mstatus = before;
+        hart.f[0] = float.box(0x3f80_0000);
+        // fsw only reads a float register, and fclass.s only writes an integer one.
+        try testing.expectEqual(@as(Stepped, .ran), stepOne(&rig, fp_word.fsw));
+        try testing.expectEqual(before, hart.mstatus & Hart.status.fs);
+        hart.f[1] = float.box(0x3f80_0000);
+        try testing.expectEqual(@as(Stepped, .ran), stepOne(&rig, fp_word.fclass_s));
+        try testing.expectEqual(before, hart.mstatus & Hart.status.fs);
+        try testing.expectEqual(@as(u64, 0), hart.mstatus & Hart.status.sd);
+
+        try testing.expectEqual(@as(Stepped, .ran), stepOne(&rig, fp_word.flw));
+        try testing.expectEqual(Hart.status.fs_dirty, hart.mstatus & Hart.status.fs);
+        try testing.expectEqual(Hart.status.sd, (try hart.csrRead(csr.number.mstatus)) & Hart.status.sd);
+        // The supervisor sees the same summary.
+        try testing.expectEqual(Hart.status.sd, (try hart.csrRead(csr.number.sstatus)) & Hart.status.sd);
+    }
+}
+
+test "a write to fcsr, frm or fflags leaves FS dirty and a read does not" {
+    var rig: Rig = .{};
+    const hart = fpRig(&rig);
+    hart.set(5, 0xff);
+
+    hart.mstatus = fs_clean;
+    for ([_]usize{ fp_word.read_fflags, fp_word.read_frm, fp_word.read_fcsr, fp_word.read_fcsr_only }) |index| {
+        try testing.expectEqual(@as(Stepped, .ran), stepOne(&rig, index));
+        try testing.expectEqual(fs_clean, hart.mstatus & Hart.status.fs);
+    }
+    for ([_]usize{ fp_word.write_fcsr, fp_word.write_frm, fp_word.write_fflags }) |index| {
+        hart.mstatus = fs_clean;
+        try testing.expectEqual(@as(Stepped, .ran), stepOne(&rig, index));
+        try testing.expectEqual(Hart.status.fs_dirty, hart.mstatus & Hart.status.fs);
+    }
+}
+
+test "fflags and frm are the low five and the next three bits of fcsr" {
+    var rig: Rig = .{};
+    const hart = fpRig(&rig);
+    hart.mstatus = fs_initial;
+
+    // csrw fcsr, 0xff takes eight bits, and each view reads its own part.
+    hart.set(5, 0xffff_ffff);
+    try testing.expectEqual(@as(Stepped, .ran), stepOne(&rig, fp_word.write_fcsr));
+    try testing.expectEqual(@as(u8, 0xff), hart.fcsr);
+    try testing.expectEqual(@as(Stepped, .ran), stepOne(&rig, fp_word.read_fflags));
+    try testing.expectEqual(@as(u64, 0x1f), hart.get(6));
+    try testing.expectEqual(@as(Stepped, .ran), stepOne(&rig, fp_word.read_frm));
+    try testing.expectEqual(@as(u64, 7), hart.get(6));
+    try testing.expectEqual(@as(Stepped, .ran), stepOne(&rig, fp_word.read_fcsr));
+    try testing.expectEqual(@as(u64, 0xff), hart.get(6));
+
+    // A write to frm leaves the flags, and a write to fflags leaves the mode.
+    hart.set(5, 0xfffe_f012);
+    try testing.expectEqual(@as(Stepped, .ran), stepOne(&rig, fp_word.write_frm));
+    try testing.expectEqual(@as(u8, 0x1f | (2 << 5)), hart.fcsr);
+    hart.set(5, 0xffff_ffe1);
+    try testing.expectEqual(@as(Stepped, .ran), stepOne(&rig, fp_word.write_fflags));
+    try testing.expectEqual(@as(u8, 1 | (2 << 5)), hart.fcsr);
+}
+
+test "a single in a register is boxed when loaded and a read of one that is not boxed gives the canonical NaN" {
+    var rig: Rig = .{};
+    const hart = fpRig(&rig);
+    hart.mstatus = fs_initial;
+    rig.bus.write(data, .double, 0x1234_5678_3f80_0000);
+
+    try testing.expectEqual(@as(Stepped, .ran), stepOne(&rig, fp_word.flw));
+    try testing.expectEqual(@as(u64, 0xffff_ffff_3f80_0000), hart.f[1]);
+    try testing.expectEqual(@as(Stepped, .ran), stepOne(&rig, fp_word.fclass_s));
+    try testing.expectEqual(@as(u64, 1 << 6), hart.get(5));
+
+    // The same bits with the upper half one short of all ones are not a single.
+    hart.f[1] = 0xffff_fffe_3f80_0000;
+    try testing.expectEqual(@as(Stepped, .ran), stepOne(&rig, fp_word.fclass_s));
+    try testing.expectEqual(@as(u64, 1 << 9), hart.get(5));
+    // fclass.d does not look at the box and reads the register as a double, here a negative NaN.
+    try testing.expectEqual(@as(Stepped, .ran), stepOne(&rig, fp_word.fclass_d));
+    try testing.expectEqual(@as(u64, 1 << 9), hart.get(5));
+}
+
+test "fclass names each of the ten classes for a single and for a double" {
+    var rig: Rig = .{};
+    const hart = fpRig(&rig);
+    hart.mstatus = fs_initial;
+
+    const single_cases = [_]u32{
+        0xff80_0000, 0xbf80_0000, 0x8000_0001, 0x8000_0000, 0x0000_0000,
+        0x0000_0001, 0x3f80_0000, 0x7f80_0000, 0x7f80_0001, 0x7fc0_0000,
+    };
+    const double_cases = [_]u64{
+        0xfff0_0000_0000_0000, 0xbff0_0000_0000_0000, 0x8000_0000_0000_0001, 0x8000_0000_0000_0000,
+        0x0000_0000_0000_0000, 0x0000_0000_0000_0001, 0x3ff0_0000_0000_0000, 0x7ff0_0000_0000_0000,
+        0x7ff0_0000_0000_0001, 0x7ff8_0000_0000_0000,
+    };
+    for (single_cases, double_cases, 0..) |single, double, bit| {
+        hart.f[1] = float.box(single);
+        try testing.expectEqual(@as(Stepped, .ran), stepOne(&rig, fp_word.fclass_s));
+        try testing.expectEqual(@as(u64, 1) << @intCast(bit), hart.get(5));
+        hart.f[1] = double;
+        try testing.expectEqual(@as(Stepped, .ran), stepOne(&rig, fp_word.fclass_d));
+        try testing.expectEqual(@as(u64, 1) << @intCast(bit), hart.get(5));
+    }
+}
+
+test "the dynamic rounding mode reads frm and a mode that does not exist is illegal" {
+    var rig: Rig = .{};
+    const hart = fpRig(&rig);
+    hart.mstatus = fs_initial;
+    hart.f[0] = float.box(0x3f80_0000);
+    // 2^-30 in ft1, which is below half a unit of one.
+    hart.f[1] = float.box(0x3080_0000);
+
+    // frm of 3 rounds up, so the sum is the single above one.
+    hart.fcsr = 3 << 5;
+    try testing.expectEqual(@as(Stepped, .ran), stepOne(&rig, fp_word.fadd_s_dynamic));
+    try testing.expectEqual(@as(u64, 0xffff_ffff_3f80_0001), hart.f[2]);
+
+    // frm of 5, 6 and 7 do not name a mode. The word traps and the result stays.
+    for ([_]u8{ 5, 6, 7 }) |mode| {
+        hart.fcsr = mode << 5;
+        hart.f[2] = 0;
+        try testing.expectEqual(Stepped{ .trapped = .illegal_instruction }, stepOne(&rig, fp_word.fadd_s_dynamic));
+        try testing.expectEqual(@as(u64, fp_words[fp_word.fadd_s_dynamic]), hart.mtval);
+        try testing.expectEqual(@as(u64, 0), hart.f[2]);
+    }
+
+    // A named mode does not read frm, so it works with a bad one.
+    hart.fcsr = 7 << 5;
+    try testing.expectEqual(@as(Stepped, .ran), stepOne(&rig, fp_word.fadd_s_rtz));
+    try testing.expectEqual(@as(u64, 0xffff_ffff_3f80_0000), hart.f[2]);
+}
+
+test "a rounding mode field of 5 or 6 does not decode and traps as illegal" {
+    var rig: Rig = .{};
+    const hart = fpRig(&rig);
+    hart.mstatus = fs_initial;
+    // fadd.s with the rm field of 0x00107153 changed to 5 and to 6.
+    const words = [_]u32{ 0x0010_5153, 0x0010_6153 };
+    loadWords(&rig, &words);
+    for (words, 0..) |word, index| {
+        try testing.expectEqual(Stepped{ .trapped = .illegal_instruction }, stepOne(&rig, index));
+        try testing.expectEqual(@as(u64, word), hart.mtval);
+    }
+}
+
+test "a float load and store trap when misaligned as the integer ones do, and leave the register" {
+    var rig: Rig = .{};
+    const hart = fpRig(&rig);
+    hart.mstatus = fs_initial;
+    hart.f[1] = 0x1111;
+
+    try testing.expectEqual(Stepped{ .trapped = .load_address_misaligned }, stepOne(&rig, fp_word.flw_misaligned));
+    try testing.expectEqual(@as(u64, data + 2), hart.mtval);
+    try testing.expectEqual(@as(u64, 0x1111), hart.f[1]);
+    try testing.expectEqual(Stepped{ .trapped = .store_address_misaligned }, stepOne(&rig, fp_word.fsd_misaligned));
+    try testing.expectEqual(@as(u64, data + 4), hart.mtval);
+    try testing.expectEqual(@as(u64, 0), rig.bus.read(data, .double));
+    // FS did not change either, because the trap came before the write.
+    try testing.expectEqual(fs_initial, hart.mstatus & Hart.status.fs);
+}
+
+test "fsgnj.d, fmv.d.x and a flag that an operation raises each leave FS dirty" {
+    var rig: Rig = .{};
+    const hart = fpRig(&rig);
+
+    hart.mstatus = fs_initial;
+    hart.set(5, 0x8000_0000_0000_0000);
+    try testing.expectEqual(@as(Stepped, .ran), stepOne(&rig, fp_word.fmv_d_x));
+    try testing.expectEqual(@as(u64, 0x8000_0000_0000_0000), hart.f[1]);
+    try testing.expectEqual(Hart.status.fs_dirty, hart.mstatus & Hart.status.fs);
+
+    hart.mstatus = fs_clean;
+    hart.f[0] = 0x3ff0_0000_0000_0000;
+    try testing.expectEqual(@as(Stepped, .ran), stepOne(&rig, fp_word.fsgnj_d));
+    try testing.expectEqual(@as(u64, 0xbff0_0000_0000_0000), hart.f[2]);
+    try testing.expectEqual(@as(u8, 0), hart.fcsr);
+    try testing.expectEqual(Hart.status.fs_dirty, hart.mstatus & Hart.status.fs);
+
+    // feq.s of a signaling NaN writes no float register and still raises invalid in fcsr.
+    hart.mstatus = fs_clean;
+    hart.f[0] = float.box(0x7f80_0001);
+    hart.f[1] = float.box(0x3f80_0000);
+    try testing.expectEqual(@as(Stepped, .ran), stepOne(&rig, fp_word.feq_s));
+    try testing.expectEqual(@as(u8, float.flag.invalid), hart.fcsr);
+    try testing.expectEqual(Hart.status.fs_dirty, hart.mstatus & Hart.status.fs);
+}
+
+test "run executes every float operation the decoder names and writes the file the decoder names" {
+    var rig: Rig = .{};
+    rig.init();
+    const hart = &rig.hart;
+    const x_mark: u64 = 0x5a5a_5a5a_5a5a_5a5a;
+    const f_mark: u64 = 0xa5a5_a5a5_a5a5_a5a5;
+
+    var count: usize = 0;
+    inline for (std.enums.values(decode.Op)) |op| {
+        const name = @tagName(op);
+        const float_op = comptime name[0] == 'f' and !std.mem.startsWith(u8, name, "fence");
+        if (float_op) {
+            // The sources are registers one to three. Register one holds an address that a load
+            // or a store may use, and every float register holds a double of one.
+            const d: decode.Decoded = .{ .op = op, .len = 4, .rd = 5, .rs1 = 1, .rs2 = 2, .rs3 = 3, .rm = 7 };
+            hart.mstatus = fs_initial;
+            hart.fcsr = 0;
+            hart.pc = platform.ram_base;
+            hart.f = @splat(0x3ff0_0000_0000_0000);
+            hart.f[5] = f_mark;
+            hart.x[1] = data;
+            hart.x[5] = x_mark;
+            _ = try run(hart, .{ .decoded = d, .word = 0 });
+
+            // An operation that writes a register of one file leaves the other file alone.
+            const files = decode.files(op);
+            switch (files.rd) {
+                .float => try testing.expectEqual(x_mark, hart.x[5]),
+                .integer => try testing.expectEqual(f_mark, hart.f[5]),
+            }
+            count += 1;
+        }
+    }
+    // Twenty eight single operations, thirty double ones and the four loads and stores.
+    try testing.expectEqual(@as(usize, 62), count);
+}
+
+test "a float operation that is not illegal retires and costs by its class" {
+    var rig: Rig = .{};
+    const hart = fpRig(&rig);
+    hart.mstatus = fs_initial;
+
+    try testing.expectEqual(@as(Stepped, .ran), stepOne(&rig, fp_word.flw));
+    try testing.expectEqual(@as(u64, Clock.cycles.memory), hart.cycles);
+    try testing.expectEqual(@as(Stepped, .ran), stepOne(&rig, fp_word.fadd_s_rtz));
+    try testing.expectEqual(@as(u64, Clock.cycles.memory + Clock.cycles.simple), hart.cycles);
+    try testing.expectEqual(@as(u64, 2), hart.instret);
 }

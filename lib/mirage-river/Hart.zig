@@ -43,6 +43,7 @@ pub const status = struct {
     pub const mpp_shift: u64 = 11;
     pub const mpp: u64 = 3 << mpp_shift;
     pub const fs: u64 = 3 << 13;
+    pub const fs_dirty: u64 = 3 << 13;
     pub const mprv: u64 = 1 << 17;
     pub const sum: u64 = 1 << 18;
     pub const mxr: u64 = 1 << 19;
@@ -95,6 +96,10 @@ const misa_extensions = letters("acdfimsu");
 
 bus: *Bus,
 x: [32]u64 = @splat(0),
+/// The float registers. A single sits in the low half with the upper half all ones.
+f: [32]u64 = @splat(0),
+/// `fflags` in bits 4 to 0 and `frm` in bits 7 to 5.
+fcsr: u8 = 0,
 pc: u64 = 0,
 privilege: Privilege = .machine,
 /// Instructions retired.
@@ -118,6 +123,9 @@ mie: u64 = 0,
 mip: u64 = 0,
 mtvec: u64 = 0,
 mcounteren: u64 = 0,
+scounteren: u64 = 0,
+hpm: [csr.hpm_counters]u64 = @splat(0),
+hpm_event: [csr.hpm_counters]u64 = @splat(0),
 mscratch: u64 = 0,
 mepc: u64 = 0,
 mcause: u64 = 0,
@@ -246,6 +254,11 @@ pub fn interrupt(self: *const Hart) ?csr.Interrupt {
     return null;
 }
 
+/// A float instruction or a float register is illegal while `FS` is clear.
+pub fn floatOn(self: *const Hart) bool {
+    return self.mstatus & status.fs != 0;
+}
+
 fn mstatusValue(self: *const Hart) u64 {
     var value = (self.mstatus & status.writable) | status.uxl | status.sxl;
     if (self.mstatus & status.fs == status.fs) value |= status.sd;
@@ -254,7 +267,12 @@ fn mstatusValue(self: *const Hart) u64 {
 
 fn counterAllowed(self: *const Hart, which: u12) bool {
     if (self.privilege == .machine) return true;
-    return (self.mcounteren >> @intCast(which - csr.number.cycle)) & 1 != 0;
+    const bit: u6 = @intCast(which - csr.number.cycle);
+    if ((self.mcounteren >> bit) & 1 == 0) return false;
+    // User mode needs the supervisor's leave as well as the machine's, and an operating system
+    // that opens a counter to its own users writes this register to say so.
+    if (self.privilege == .user and (self.scounteren >> bit) & 1 == 0) return false;
+    return true;
 }
 
 pub fn csrRead(self: *Hart, which: u12) Trapped!u64 {
@@ -262,6 +280,14 @@ pub fn csrRead(self: *Hart, which: u12) Trapped!u64 {
     if (level > @backingInt(self.privilege)) return self.denied();
 
     return switch (which) {
+        csr.number.fflags, csr.number.frm, csr.number.fcsr => blk: {
+            if (!self.floatOn()) return self.denied();
+            break :blk switch (which) {
+                csr.number.fflags => self.fcsr & 0x1f,
+                csr.number.frm => self.fcsr >> 5,
+                else => self.fcsr,
+            };
+        },
         csr.number.sstatus => self.mstatusValue() & status.supervisor_view,
         csr.number.sie => self.mie & (self.mideleg & supervisor_interrupts),
         csr.number.stvec => self.stvec,
@@ -282,6 +308,7 @@ pub fn csrRead(self: *Hart, which: u12) Trapped!u64 {
         csr.number.mideleg => self.mideleg,
         csr.number.mie => self.mie,
         csr.number.mtvec => self.mtvec,
+        csr.number.scounteren => self.scounteren,
         csr.number.mcounteren => self.mcounteren,
         csr.number.menvcfg => 0,
         csr.number.mscratch => self.mscratch,
@@ -294,6 +321,15 @@ pub fn csrRead(self: *Hart, which: u12) Trapped!u64 {
         csr.number.cycle => if (self.counterAllowed(which)) self.cycles else return self.denied(),
         csr.number.time => if (self.counterAllowed(which)) self.now() else return self.denied(),
         csr.number.instret => if (self.counterAllowed(which)) self.instret else return self.denied(),
+        // The performance counters count nothing, because this model is not cycle accurate and a
+        // number it invented would be read as one. They exist so that a guest asking for one is
+        // answered rather than trapped.
+        csr.number.mhpmcounter3...csr.number.mhpmcounter6 => self.hpm[which - csr.number.mhpmcounter3],
+        csr.number.mhpmevent3...csr.number.mhpmevent6 => self.hpm_event[which - csr.number.mhpmevent3],
+        csr.number.hpmcounter3...csr.number.hpmcounter6 => if (self.counterAllowed(which))
+            self.hpm[which - csr.number.hpmcounter3]
+        else
+            return self.denied(),
         csr.number.mvendorid, csr.number.marchid, csr.number.mimpid, csr.number.mhartid => 0,
         else => self.denied(),
     };
@@ -321,6 +357,17 @@ pub fn csrWrite(self: *Hart, which: u12, value: u64) Trapped!void {
     if (which >> 10 == 3) return self.denied();
 
     switch (which) {
+        csr.number.fflags, csr.number.frm, csr.number.fcsr => {
+            if (!self.floatOn()) return self.denied();
+            const old: u64 = self.fcsr;
+            const next = switch (which) {
+                csr.number.fflags => merge(old, value, 0x1f),
+                csr.number.frm => merge(old, value << 5, 0xe0),
+                else => value & 0xff,
+            };
+            self.fcsr = @intCast(next);
+            self.mstatus |= status.fs_dirty;
+        },
         csr.number.sstatus => self.mstatus = merge(self.mstatus, value, status.supervisor_view & status.writable),
         csr.number.sie => {
             const mask = self.mideleg & supervisor_interrupts;
@@ -353,7 +400,8 @@ pub fn csrWrite(self: *Hart, which: u12, value: u64) Trapped!void {
         csr.number.mideleg => self.mideleg = value & supervisor_interrupts,
         csr.number.mie => self.mie = value & (supervisor_interrupts | machine_interrupts),
         csr.number.mtvec => self.mtvec = vector(self.mtvec, value),
-        csr.number.mcounteren => self.mcounteren = value & 7,
+        csr.number.scounteren => self.scounteren = value & csr.counteren_mask,
+        csr.number.mcounteren => self.mcounteren = value & csr.counteren_mask,
         csr.number.menvcfg => {},
         csr.number.mscratch => self.mscratch = value,
         csr.number.mepc => self.mepc = value & ~@as(u64, 1),
@@ -362,6 +410,8 @@ pub fn csrWrite(self: *Hart, which: u12, value: u64) Trapped!void {
         csr.number.mip => self.mip = merge(self.mip, value, software_mip),
         csr.number.mcycle => self.cycles = value,
         csr.number.minstret => self.instret = value,
+        csr.number.mhpmcounter3...csr.number.mhpmcounter6 => self.hpm[which - csr.number.mhpmcounter3] = value,
+        csr.number.mhpmevent3...csr.number.mhpmevent6 => self.hpm_event[which - csr.number.mhpmevent3] = value,
         else => return self.denied(),
     }
 }
@@ -1293,4 +1343,59 @@ test "a pointer entry carrying a bit that only a leaf uses faults" {
         paged.put(&rig, paged.root_at, paged.index(paged.va, 2), paged.entry(paged.mid_at, pte.v | bit));
         try paged.expectPageFault(&rig.hart, .load, paged.va);
     }
+}
+
+test "a counter open to a user needs the leave of both the machine and the supervisor" {
+    var rig: Rig = .{};
+    rig.init();
+    const hart = &rig.hart;
+
+    // The word the guest trapped on before this register existed: csrw scounteren, x5.
+    hart.set(5, 1);
+    hart.privilege = .supervisor;
+    try hart.csrWrite(csr.number.scounteren, hart.get(5));
+    try testing.expectEqual(@as(u64, 1), try hart.csrRead(csr.number.scounteren));
+
+    // Supervisor mode reads the cycle counter on the machine's leave alone.
+    hart.mcounteren = 1;
+    _ = try hart.csrRead(csr.number.cycle);
+
+    // A user needs both, and the supervisor's is the one it just granted.
+    hart.privilege = .user;
+    _ = try hart.csrRead(csr.number.cycle);
+    hart.scounteren = 0;
+    try testing.expectError(error.Trapped, hart.csrRead(csr.number.cycle));
+    try testing.expectEqual(csr.Cause.illegal_instruction, hart.fault.cause);
+
+    // And the machine's refusal stands whatever the supervisor said.
+    hart.scounteren = 1;
+    hart.mcounteren = 0;
+    try testing.expectError(error.Trapped, hart.csrRead(csr.number.cycle));
+}
+
+test "a counter enable register keeps a bit for every counter the board builds" {
+    var rig: Rig = .{};
+    rig.init();
+    const hart = &rig.hart;
+
+    // Three counters every hart has and four of this board's, so the seven low bits stay and
+    // anything above them is a counter nobody built.
+    try hart.csrWrite(csr.number.mcounteren, ~@as(u64, 0));
+    try testing.expectEqual(csr.counteren_mask, try hart.csrRead(csr.number.mcounteren));
+
+    // A performance counter answers rather than trapping, and the event it was told to count
+    // reads back.
+    hart.mcounteren = csr.counteren_mask;
+    hart.privilege = .supervisor;
+    _ = try hart.csrRead(csr.number.hpmcounter3);
+    _ = try hart.csrRead(csr.number.hpmcounter6);
+    hart.privilege = .machine;
+    try hart.csrWrite(csr.number.mhpmevent3, 7);
+    try testing.expectEqual(@as(u64, 7), try hart.csrRead(csr.number.mhpmevent3));
+
+    // The enable bit of a performance counter gates it the same way as the cycle counter's.
+    hart.privilege = .supervisor;
+    hart.mcounteren = csr.counteren_mask & ~(@as(u64, 1) << 3);
+    try testing.expectError(error.Trapped, hart.csrRead(csr.number.hpmcounter3));
+    _ = try hart.csrRead(csr.number.hpmcounter6);
 }

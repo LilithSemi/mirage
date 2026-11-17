@@ -2,8 +2,10 @@
 //! time follows what it ran. A guest that read the host's clock would see a machine as fast as
 //! the host, and a firmware timeout that only appears near 1 MIPS would never appear.
 //!
-//! The hart counts cycles at `platform.timebase_hz`, the same rate `mtime` advances at. So one
-//! number serves both the `mcycle` register and the clock the CLINT answers from.
+//! The hart counts cycles at the board's `platform.timebaseHz`, the same rate `mtime` advances
+//! at. So one number serves both the `mcycle` register and the clock the CLINT answers from. The
+//! count is never scaled, so the clock holds no board and the board only matters to whoever turns
+//! cycles into seconds.
 
 const std = @import("std");
 const testing = @import("mirage-testing");
@@ -34,12 +36,16 @@ pub const cycles = struct {
 pub fn cost(op: decode.Op) u64 {
     return switch (op) {
         .lb, .lh, .lw, .ld, .lbu, .lhu, .lwu, .sb, .sh, .sw, .sd => cycles.memory,
+        .flw, .fld, .fsw, .fsd => cycles.memory,
         .lr_w, .sc_w, .amoswap_w, .amoadd_w, .amoxor_w, .amoand_w, .amoor_w => cycles.memory,
         .amomin_w, .amomax_w, .amominu_w, .amomaxu_w => cycles.memory,
         .lr_d, .sc_d, .amoswap_d, .amoadd_d, .amoxor_d, .amoand_d, .amoor_d => cycles.memory,
         .amomin_d, .amomax_d, .amominu_d, .amomaxu_d => cycles.memory,
         .mul, .mulh, .mulhsu, .mulhu, .mulw => cycles.multiply,
+        .fmul_s, .fmul_d, .fmadd_s, .fmsub_s, .fnmsub_s, .fnmadd_s => cycles.multiply,
+        .fmadd_d, .fmsub_d, .fnmsub_d, .fnmadd_d => cycles.multiply,
         .div, .divu, .rem, .remu, .divw, .divuw, .remw, .remuw => cycles.divide,
+        .fdiv_s, .fdiv_d, .fsqrt_s, .fsqrt_d => cycles.divide,
         .fence, .fence_i, .sfence_vma => cycles.fence,
         else => cycles.simple,
     };

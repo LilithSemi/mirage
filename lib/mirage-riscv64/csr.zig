@@ -7,9 +7,13 @@ const testing = @import("mirage-testing");
 
 /// The registers River rc1-f implements, by number.
 pub const number = struct {
+    pub const fflags = 0x001;
+    pub const frm = 0x002;
+    pub const fcsr = 0x003;
     pub const sstatus = 0x100;
     pub const sie = 0x104;
     pub const stvec = 0x105;
+    pub const scounteren = 0x106;
     pub const senvcfg = 0x10a;
     pub const sscratch = 0x140;
     pub const sepc = 0x141;
@@ -36,6 +40,14 @@ pub const number = struct {
     pub const cycle = 0xc00;
     pub const time = 0xc01;
     pub const instret = 0xc02;
+    /// The performance counters, and the events they are told to count. Delta V1 builds four, so
+    /// the numbers run from three to six.
+    pub const mhpmevent3 = 0x323;
+    pub const mhpmevent6 = 0x326;
+    pub const mhpmcounter3 = 0xb03;
+    pub const mhpmcounter6 = 0xb06;
+    pub const hpmcounter3 = 0xc03;
+    pub const hpmcounter6 = 0xc06;
     pub const mvendorid = 0xf11;
     pub const marchid = 0xf12;
     pub const mimpid = 0xf13;
@@ -95,4 +107,19 @@ test "the external interrupt numbers agree with the board's device tree" {
     const platform = @import("platform.zig");
     try testing.expectEqual(platform.machine_external, @backingInt(Interrupt.machine_external));
     try testing.expectEqual(platform.supervisor_external, @backingInt(Interrupt.supervisor_external));
+}
+
+/// Performance counters this board builds, beside the cycle, time and instruction counters every
+/// hart has. River's RC1.f gives Delta V1 four, so `mhpmcounter3` to `mhpmcounter6` exist.
+pub const hpm_counters = 4;
+
+/// The bits a counter enable register takes: the cycle, time and instruction counters, then one
+/// for each performance counter that exists. A bit for a counter nobody built reads zero.
+pub const counteren_mask: u64 = 0x7 | (((1 << hpm_counters) - 1) << 3);
+
+test "a counter enable register holds a bit for each counter the board has" {
+    // Three counters every hart has, then four of this board's, so seven bits from zero.
+    try testing.expectEqual(@as(u64, 0x7f), counteren_mask);
+    try testing.expectEqual(@as(u12, number.hpmcounter3 + hpm_counters - 1), number.hpmcounter6);
+    try testing.expectEqual(@as(u12, number.mhpmcounter3 + hpm_counters - 1), number.mhpmcounter6);
 }
