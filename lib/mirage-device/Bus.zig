@@ -45,20 +45,33 @@ fn find(self: *Bus, gpa: u64, size: Size) ?Found {
     return null;
 }
 
-pub fn read(self: *Bus, gpa: u64, size: Size) u64 {
+/// Read, or nothing where the address belongs to no device. A hypervisor guest reads zero from
+/// such an address, because the hardware under it already decided. An emulated cpu has to decide
+/// for itself, and it raises an access fault, so it asks this way.
+pub fn tryRead(self: *Bus, gpa: u64, size: Size) ?u64 {
     const found = self.find(gpa, size) orelse {
         self.unmapped += 1;
-        return 0;
+        return null;
     };
     return found.device.vtable.read(found.device.ctx, found.offset, size);
 }
 
-pub fn write(self: *Bus, gpa: u64, size: Size, value: u64) void {
+/// Write, and say whether a device took it.
+pub fn tryWrite(self: *Bus, gpa: u64, size: Size, value: u64) bool {
     const found = self.find(gpa, size) orelse {
         self.unmapped += 1;
-        return;
+        return false;
     };
     found.device.vtable.write(found.device.ctx, found.offset, size, value);
+    return true;
+}
+
+pub fn read(self: *Bus, gpa: u64, size: Size) u64 {
+    return self.tryRead(gpa, size) orelse 0;
+}
+
+pub fn write(self: *Bus, gpa: u64, size: Size, value: u64) void {
+    _ = self.tryWrite(gpa, size, value);
 }
 
 const Counter = struct {
@@ -135,4 +148,20 @@ test "an access that runs past the end of a device does not reach it" {
 
     try testing.expectEqual(@as(u32, 0), counter.writes);
     try testing.expectEqual(@as(u64, 1), bus.unmapped);
+}
+
+test "an access nobody claimed is told apart from one that read zero" {
+    var counter: Counter = .{};
+    var devices = [_]Device{counter.device(0x0900_0000, 0x1000)};
+    var bus: Bus = .{ .devices = &devices };
+
+    // The value comes from the device, so it is the device's answer and not a fallback.
+    try testing.expectEqual(@as(?u64, 0x55), bus.tryRead(0x0900_0000, .word));
+    try std.testing.expect(bus.tryWrite(0x0900_0000, .word, 1));
+
+    try testing.expectEqual(@as(?u64, null), bus.tryRead(0x0a00_0000, .word));
+    try std.testing.expect(!bus.tryWrite(0x0a00_0000, .word, 1));
+
+    try testing.expectEqual(@as(u32, 1), counter.writes);
+    try testing.expectEqual(@as(u64, 2), bus.unmapped);
 }
