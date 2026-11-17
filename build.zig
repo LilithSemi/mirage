@@ -265,6 +265,7 @@ pub fn build(b: *std.Build) void {
                     .{ .name = "mirage-arm64", .module = arm64 },
                     .{ .name = "mirage-arch", .module = arch },
                     .{ .name = "mirage-device", .module = device },
+                    .{ .name = "mirage-riscv64", .module = riscv64 },
                     .{ .name = "mirage-image", .module = image },
                     .{ .name = "mirage-net", .module = net },
                     .{ .name = "mirage-memory", .module = memory },
@@ -285,7 +286,10 @@ pub fn build(b: *std.Build) void {
                 .root_source_file = b.path("src/Options.zig"),
                 .target = target,
                 .optimize = optimize,
-                .imports = &.{.{ .name = "mirage-device", .module = device }},
+                .imports = &.{
+                    .{ .name = "mirage-device", .module = device },
+                    .{ .name = "mirage-riscv64", .module = riscv64 },
+                },
             }),
         });
         const run_option_tests = b.addRunArtifact(option_tests);

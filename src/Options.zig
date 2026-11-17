@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const device = @import("mirage-device");
+const riscv64 = @import("mirage-riscv64");
 
 pub const usage =
     \\mirage <command> [options]
@@ -54,6 +55,10 @@ pub const usage =
     \\                        boards: prototype, chenega-v1-ax7203
     \\                        cores: gc1.n, gc1.mi, gc1.s, gc1.f, gc1.ma
     \\                        a size takes K, M or G, and an address takes 0x
+    \\  --machine <name>      the machine to run, as `name,setting=value`
+    \\                        river[,soc=ulx3s|arty-s7]
+    \\                        a river board brings: maskrom, clint, plic, sram,
+    \\                        uart-16550, sdhci, spi-nor
     \\  --trace <path>        write what the devices did, one json line each
     \\  --stop-on <text>      stop once the guest has printed this
     \\  --share <name>=<dir>  offer that directory under that name, read only
@@ -134,6 +139,9 @@ pci: bool = false,
 /// The devices the caller asked for, in the order they asked.
 devices: [max_devices]Device = @splat(.{}),
 device_count: usize = 0,
+/// The machine to run, where a caller named one. Nothing named means the hypervisor this host
+/// has. The settings read the same way a device's do, so `river,soc=ulx3s` parses here.
+machine: Device = .{},
 /// Where to write what the devices were asked to do. For a caller testing a driver rather than
 /// running a guest: the counts a run prints say how much happened, and this says what.
 trace: ?[]const u8 = null,
@@ -161,9 +169,9 @@ sev_policy: u32 = 0,
 /// scratch area, somewhere to keep notes, and whatever a project binds, so the number is not small.
 pub const max_shares = 16;
 
-/// How many devices a caller may name. A machine of this shape has a handful of slots, and a guest
-/// is given the devices it was told about in the tree beside them.
-pub const max_devices = 4;
+/// How many devices a caller may name. A board's own list is the floor: a machine whose devices
+/// did not fit would be a machine this program cannot run.
+pub const max_devices = 12;
 
 /// A device the caller asked for, written the way a machine takes one: a name, and settings after
 /// it. `glacier-pci,optrom=/path/to/rom`.
@@ -206,6 +214,24 @@ pub const Device = struct {
 /// device is, then the bus it is on. A virtio device behind the bridge would be `virtio-net-pci`
 /// by the same rule.
 pub const known_devices = [_][]const u8{"glacier-pci"};
+
+/// The machines this program runs. A name that is not one of these is a machine nobody builds.
+pub const known_machines = [_][]const u8{"river"};
+
+/// The device names a board brings, which a caller may replace one of. They are the board's own
+/// names, so the list and the geometry cannot drift apart.
+pub fn boardDevice(name: []const u8) bool {
+    return riscv64.platform.find(.delta_v1_ulx3s, name) != null;
+}
+
+/// Which build of the board, from the `soc` setting. The smaller one by default, because it is
+/// the one a fixed layout fails to fit on.
+pub fn soc(self: *const Options) error{UnknownSoc}!riscv64.platform.Soc {
+    const said = self.machine.get("soc") orelse return .delta_v1_ulx3s;
+    if (std.mem.eql(u8, said, "ulx3s") or std.mem.eql(u8, said, "delta-v1-ulx3s")) return .delta_v1_ulx3s;
+    if (std.mem.eql(u8, said, "arty-s7") or std.mem.eql(u8, said, "delta-v1-arty-s7")) return .delta_v1_arty_s7;
+    return error.UnknownSoc;
+}
 
 /// The device of this name the caller asked for, if they asked for one.
 pub fn asked(self: *const Options, name: []const u8) ?Device {
@@ -296,6 +322,17 @@ pub fn parse(args: []const [:0]const u8) !Options {
             options.trace = value;
         } else if (std.mem.eql(u8, name, "--stop-on")) {
             options.stop_on = value;
+        } else if (std.mem.eql(u8, name, "--machine")) {
+            const end = std.mem.indexOfScalar(u8, value, ',') orelse value.len;
+            options.machine = .{
+                .name = value[0..end],
+                .settings = if (end == value.len) &.{} else value[end + 1 ..],
+            };
+            var known = false;
+            for (known_machines) |each| {
+                if (std.mem.eql(u8, options.machine.name, each)) known = true;
+            }
+            if (!known) return error.UnknownMachine;
         } else if (std.mem.eql(u8, name, "--device")) {
             if (options.device_count == max_devices) return error.TooManyDevices;
             const end = std.mem.indexOfScalar(u8, value, ',') orelse value.len;
@@ -304,8 +341,9 @@ pub fn parse(args: []const [:0]const u8) !Options {
                 .settings = if (end == value.len) &.{} else value[end + 1 ..],
             };
             options.device_count += 1;
-            // A card needs a bridge to sit behind, so asking for one asks for the other.
-            options.pci = true;
+            // A card needs a bridge to sit behind, so asking for one asks for the other. A board
+            // device is on the system bus and asks for nothing.
+            if (std.mem.endsWith(u8, value[0..end], "-pci")) options.pci = true;
         } else if (std.mem.eql(u8, name, "--root-hash")) {
             options.root_hash = value;
         } else if (std.mem.eql(u8, name, "--firmware-at")) {
@@ -407,9 +445,17 @@ pub fn complain(self: Options, out: *std.Io.Writer, cpu_room: u64) !bool {
         for (known_devices) |name| {
             if (std.mem.eql(u8, each.name, name)) known = true;
         }
+        if (boardDevice(each.name)) known = true;
         if (!known) {
             try out.print("there is no device called {s}, and this machine makes:\n", .{each.name});
             for (known_devices) |name| try out.print("  {s}\n", .{name});
+            return true;
+        }
+        if (boardDevice(each.name) and !std.mem.eql(u8, self.machine.name, "river")) {
+            try out.print(
+                "{s} is a device of a river board, and this run has no board. add --machine river\n",
+                .{each.name},
+            );
             return true;
         }
         // A card is described by numbers the caller gives, and one nobody could build is the
@@ -505,4 +551,51 @@ test "a card nobody could build is refused by what is wrong with it" {
     });
     try std.testing.expect(try options.complain(&said, 64));
     try std.testing.expect(std.mem.indexOf(u8, said.buffered(), "every row of the frame buffer") != null);
+}
+
+test "a caller names a machine and the board build it has" {
+    const options = try parse(&.{ "--machine", "river,soc=ulx3s" });
+    try std.testing.expectEqualStrings("river", options.machine.name);
+    try std.testing.expectEqual(riscv64.platform.Soc.delta_v1_ulx3s, try options.soc());
+}
+
+test "a machine with no board build named takes the smaller board" {
+    const options = try parse(&.{ "--machine", "river" });
+    // The smaller build is the one a fixed layout fails to fit on, so it is the one a caller who
+    // said nothing gets and the one a test run by default covers.
+    try std.testing.expectEqual(riscv64.platform.Soc.delta_v1_ulx3s, try options.soc());
+}
+
+test "a machine nobody builds is refused" {
+    try std.testing.expectError(error.UnknownMachine, parse(&.{ "--machine", "nautilus" }));
+}
+
+test "a river device asked for without the river machine is refused" {
+    const options = try parse(&.{ "--kernel", "/k", "--device", "clint" });
+    var room: [512]u8 = undefined;
+    var said: std.Io.Writer = .fixed(&room);
+    // A guest on a hypervisor has no use for a board's interrupt controller, and a run that
+    // quietly dropped it would be a run missing what it was asked to have.
+    try std.testing.expect(try options.complain(&said, 64));
+    try std.testing.expect(std.mem.indexOf(u8, said.buffered(), "add --machine river") != null);
+}
+
+test "a board device with its board is taken" {
+    const options = try parse(&.{ "--kernel", "/k", "--machine", "river", "--device", "clint" });
+    var room: [512]u8 = undefined;
+    var said: std.Io.Writer = .fixed(&room);
+    // The refusal above has to be about the missing board and nothing else. A check that turned
+    // every board device away would pass that test and fail this one.
+    try std.testing.expect(!try options.complain(&said, 64));
+}
+
+test "a device that is not on the bridge does not ask for one" {
+    const options = try parse(&.{ "--machine", "river", "--device", "clint" });
+    // Only a name ending in the bridge asks for the bridge. A board device asking for one would
+    // give a River guest a pci host it has no driver for.
+    try std.testing.expect(!options.pci);
+}
+
+test "the board's whole device list fits" {
+    try std.testing.expect(riscv64.platform.devices(.delta_v1_ulx3s).len <= max_devices);
 }
