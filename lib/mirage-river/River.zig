@@ -91,11 +91,30 @@ fn run(ctx: *anyopaque, vcpu: Backend.VcpuId) Backend.Error!Backend.Exit {
     while (left > 0) : (left -= 1) {
         self.poll();
         switch (self.hart.step()) {
-            .idle => return .wfi,
+            .idle => if (self.nextDue()) |when| {
+                // Time passes while a hart waits, and no instruction carries it. Without this a
+                // guest waiting on a timer spends an exit for every fourteen cycles, and a
+                // timeout the firmware sets for ninety seconds is never reached.
+                self.hart.cycles = when;
+            } else return .wfi,
             .ran, .trapped, .interrupted => {},
         }
     }
     return .interrupted;
+}
+
+/// The soonest time a timer will wake this hart, if one will. An interrupt that is already
+/// pending answers now, so a hart with work to do is never carried past it.
+fn nextDue(self: *River) ?u64 {
+    if (self.hart.interrupt() != null) return self.hart.now();
+    var soonest: ?u64 = null;
+    if (self.clint) |clint| soonest = clint.deadline(0);
+    // A deadline nobody set reads as the largest time there is, and that is not a wait.
+    const supervisor = self.hart.stimecmp;
+    if (supervisor != std.math.maxInt(u64) and supervisor > self.hart.now()) {
+        if (soonest == null or supervisor < soonest.?) soonest = supervisor;
+    }
+    return soonest;
 }
 
 fn completeMmioRead(ctx: *anyopaque, vcpu: Backend.VcpuId, value: u64) Backend.Error!void {
@@ -348,4 +367,61 @@ test "a software interrupt from the clint arrives as the machine software interr
     clint.software[0] = true;
     _ = try hv.run(id);
     try testing.expectEqual(@as(u64, 0x8000_0000_0000_0003), river.hart.mcause);
+}
+
+test "an idle hart is carried to its timer rather than waiting an exit at a time" {
+    var rig: Hart.Rig = .{};
+    rig.init();
+    var engine: River = .{ .hart = rig.hart };
+    engine.hart.bus = &rig.bus;
+    var clock: Clock = .{ .hart = &engine.hart };
+    var clint: device.Clint = .{ .ticks = clock.ticks(), .harts = 1 };
+    engine.hart.ticks = clock.ticks();
+    engine.clint = &clint;
+    const hv = engine.backend();
+    _ = try hv.addVcpu();
+
+    // A hart that may take the machine timer, waiting on a wfi at the start of RAM.
+    engine.hart.mie = csr.bit(.machine_timer);
+    engine.hart.mstatus = 1 << 3;
+    engine.hart.mtvec = platform.ram_base + 0x100;
+    // A `wfi` to wait on, and another where the trap lands, so the hart stops there rather than
+    // running into memory nobody wrote.
+    rig.bus.write(platform.ram_base, .word, 0x1050_0073);
+    rig.bus.write(platform.ram_base + 0x100, .word, 0x1050_0073);
+    engine.hart.pc = platform.ram_base;
+
+    // One second of this board's time, which is the timebase, and well past any quantum.
+    const due = platform.timebase_hz;
+    clint.mtimecmp[0] = due;
+
+    const exit = try hv.run(0);
+
+    // The clock reached the deadline and the hart took the timer inside one exit. The trap
+    // cleared `MIE`, so the handler's own wait has nothing left to wait for.
+    try testing.expectEqual(@as(Backend.Exit, .wfi), exit);
+    try std.testing.expect(engine.hart.cycles >= due);
+    try testing.expectEqual(csr.interrupt(.machine_timer), engine.hart.mcause);
+    // The `wfi` retired before the hart idled, so the trap belongs to the instruction after it.
+    try testing.expectEqual(platform.ram_base + 4, engine.hart.mepc);
+}
+
+test "an idle hart with no timer set still comes back to its caller" {
+    var rig: Hart.Rig = .{};
+    rig.init();
+    var engine: River = .{ .hart = rig.hart };
+    engine.hart.bus = &rig.bus;
+    var clock: Clock = .{ .hart = &engine.hart };
+    var clint: device.Clint = .{ .ticks = clock.ticks(), .harts = 1 };
+    engine.hart.ticks = clock.ticks();
+    engine.clint = &clint;
+    const hv = engine.backend();
+    _ = try hv.addVcpu();
+
+    rig.bus.write(platform.ram_base, .word, 0x1050_0073);
+    engine.hart.pc = platform.ram_base;
+
+    // Nobody armed either timer, so there is nothing to be carried to.
+    try testing.expectEqual(@as(Backend.Exit, .wfi), try hv.run(0));
+    try std.testing.expect(engine.hart.cycles < platform.timebase_hz);
 }

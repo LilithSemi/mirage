@@ -62,6 +62,18 @@ pub fn device(self: *Clint, base: u64) Bus.Device {
     };
 }
 
+/// When this hart's timer is next due, if it is still ahead. A hart that is waiting for nothing
+/// else can be carried straight to this, which is the difference between a guest reaching a
+/// ninety second timeout in a moment and never reaching it at all.
+pub fn deadline(self: *Clint, hart: u32) ?u64 {
+    if (hart >= self.harts) return null;
+    const when = self.mtimecmp[hart];
+    // A deadline nobody set is never due, so it is not something to wait for either.
+    if (when == std.math.maxInt(u64)) return null;
+    if (when <= self.ticks.now(self.ticks.ctx)) return null;
+    return when;
+}
+
 pub fn pending(self: *Clint, hart: u32) Pending {
     if (hart >= self.harts) return .{ .software = false, .timer = false };
     return .{
