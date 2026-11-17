@@ -4,8 +4,14 @@
 //! The kernel's early console polls the line status and writes a byte at a time. The full
 //! driver the first process reaches instead writes a byte, enables the transmit interrupt,
 //! and waits for it before writing the next. So the transmit holding register carries the
-//! bytes, the line status says the transmitter is free, and the port raises an interrupt
-//! whenever the transmit interrupt is enabled, because the transmitter is never busy.
+//! bytes and the line status says the transmitter is free.
+//!
+//! The transmit interrupt is a **latch**, not a level, and that is the whole of why. This
+//! transmitter is never busy, so a port that raised the interrupt for as long as the guest
+//! wanted it would raise it again the instant the handler returned, and a guest that leaves the
+//! interrupt enabled would do nothing else ever again. One guest here spent a hundred times its
+//! own boot inside that loop. So the latch is set when the transmitter becomes free, and reading
+//! the identification register clears it, which is what the register is for.
 
 const std = @import("std");
 const testing = @import("mirage-testing");
@@ -65,6 +71,20 @@ const iir_thri: u8 = 0x02;
 /// `UART_IIR_NO_INT`: the low bit set means nothing is pending.
 const iir_none: u8 = 0x01;
 
+/// The modem control lines a guest drives, and the status lines they come back on in loopback.
+const mcr_dtr: u8 = 0x01;
+const mcr_rts: u8 = 0x02;
+const mcr_out1: u8 = 0x04;
+const mcr_out2: u8 = 0x08;
+const mcr_loop: u8 = 0x10;
+const msr_cts: u8 = 0x10;
+const msr_dsr: u8 = 0x20;
+const msr_ring: u8 = 0x40;
+const msr_carrier: u8 = 0x80;
+
+/// Clear to send, data set ready and carrier, which is a cable that is plugged in.
+const msr_connected: u8 = msr_cts | msr_dsr | msr_carrier;
+
 /// `UART_LCR_DLAB`: the first two registers carry the baud rate divisor while this is set.
 const lcr_dlab: u8 = 0x80;
 
@@ -73,6 +93,12 @@ sink: *std.Io.Writer,
 /// a shell cannot be used from, so the port holds what arrives until the guest asks for it.
 typed: [input_room]u8 = @splat(0),
 held: usize = 0,
+/// Whether the transmitter going free is waiting to be told about. Set when a byte leaves and
+/// when the guest asks to hear about it, cleared by the read that services it.
+empty_latched: bool = false,
+/// The modem control register. A guest sets the loopback bit and expects to read its own control
+/// lines back as status, which is how a driver decides the port exists at all.
+mcr: u8 = 0,
 /// Something to watch the guest say, and whether it has said it yet. A caller testing a guest
 /// runs it until it prints a thing it knows rather than until a clock runs out, which is the
 /// difference between a test that takes a second and one that takes a minute.
@@ -115,7 +141,7 @@ pub fn device(self: *Uart16550, port: u64) Bus.Device {
 /// the port's interrupt line to match.
 pub fn signalling(self: *const Uart16550) bool {
     if (self.held > 0 and self.ier & ier_rdi != 0) return true;
-    return self.ier & ier_thri != 0;
+    return self.empty_latched and self.ier & ier_thri != 0;
 }
 
 /// Give the port bytes somebody typed. Returns how many it took: a guest that is not reading
@@ -162,13 +188,17 @@ fn read(ctx: *anyopaque, offset: u64, size: Bus.Size) u64 {
         // transmitter is free again at once, so the next read says so too.
         reg.iir_fcr => if (self.held > 0 and self.ier & ier_rdi != 0)
             iir_rdi
-        else if (self.ier & ier_thri != 0)
-            iir_thri
-        else
-            iir_none,
+        else if (self.empty_latched and self.ier & ier_thri != 0) serviced: {
+            // Reading this register is how a handler services the transmitter going free, and
+            // servicing it is what clears it. A port that kept reporting it would be asking to
+            // be interrupted again the moment the handler returned.
+            self.empty_latched = false;
+            break :serviced iir_thri;
+        } else iir_none,
         reg.lcr => self.lcr,
         reg.scr => self.scratch,
-        reg.mcr, reg.msr => 0,
+        reg.mcr => self.mcr,
+        reg.msr => self.modem(),
         else => 0,
     };
 }
@@ -204,16 +234,23 @@ fn write(ctx: *anyopaque, offset: u64, size: Bus.Size, value: u64) void {
             self.sink.writeByte(@truncate(value)) catch {
                 self.dropped += 1;
             };
+            // The byte is gone, so the transmitter is free again and says so once.
+            self.empty_latched = true;
         },
         reg.ier => if (self.dlab()) {
             self.divisor_high = @truncate(value);
         } else {
+            // Asking to hear about a free transmitter, while it is already free, is answered.
+            // That is how a driver starts a transmission it has nothing queued behind.
+            if (value & ier_thri != 0 and self.ier & ier_thri == 0) self.empty_latched = true;
             self.ier = @truncate(value);
         },
         reg.lcr => self.lcr = @truncate(value),
         reg.scr => self.scratch = @truncate(value),
         // IIR/FCR, MCR, MSR: accepted and ignored.
-        reg.iir_fcr, reg.mcr, reg.msr => {},
+        reg.mcr => self.mcr = @truncate(value),
+        // IIR/FCR and MSR: accepted and ignored. The status is wiring, not a register a guest sets.
+        reg.iir_fcr, reg.msr => {},
         else => {},
     }
 }
@@ -315,4 +352,72 @@ test "a byte somebody typed waits in the port until the guest reads it" {
     _ = one.vtable.read(one.ctx, reg.thr, .byte);
     try testing.expectEqual(@as(usize, input_room), port.hears(&flood));
     try testing.expectEqual(@as(usize, 0), port.hears("more"));
+}
+
+test "the transmitter going free is told once and not for as long as it is free" {
+    var written: [8]u8 = @splat(0);
+    var writer = std.Io.Writer.fixed(&written);
+    var port: Uart16550 = .{ .sink = &writer };
+    var one = port.device(0);
+
+    // Nobody has asked, so nothing is pending however free the transmitter is.
+    try std.testing.expect(!port.signalling());
+
+    // Asking, while it is free, is answered once.
+    one.vtable.write(one.ctx, reg.ier, .byte, ier_thri);
+    try std.testing.expect(port.signalling());
+    try testing.expectEqual(@as(u64, iir_thri), one.vtable.read(one.ctx, reg.iir_fcr, .byte));
+    // Serviced, so it is quiet until something happens again. A port that stayed asserted here
+    // would re-enter the handler for ever.
+    try std.testing.expect(!port.signalling());
+    try testing.expectEqual(@as(u64, iir_none), one.vtable.read(one.ctx, reg.iir_fcr, .byte));
+
+    // A byte sent makes it free again, once.
+    one.vtable.write(one.ctx, reg.thr, .byte, 'k');
+    try std.testing.expect(port.signalling());
+    try testing.expectEqual(@as(u64, iir_thri), one.vtable.read(one.ctx, reg.iir_fcr, .byte));
+    try std.testing.expect(!port.signalling());
+}
+
+/// The modem status the guest reads.
+///
+/// A driver decides whether a port is there by setting the loopback bit with two control lines
+/// raised and checking that they come back as status. A port that answered zero would be read as
+/// absent, and then nothing can open it: Linux's 8250 writes `UART_MCR_LOOP | 0x0A` and requires
+/// 0x90 back, which is request-to-send and the second output appearing as clear-to-send and
+/// carrier. Outside loopback the lines read as a cable that is plugged in, because a console whose
+/// carrier is low blocks whoever opens it.
+fn modem(self: *const Uart16550) u8 {
+    if (self.mcr & mcr_loop == 0) return msr_connected;
+    var status: u8 = 0;
+    if (self.mcr & mcr_dtr != 0) status |= msr_dsr;
+    if (self.mcr & mcr_rts != 0) status |= msr_cts;
+    if (self.mcr & mcr_out1 != 0) status |= msr_ring;
+    if (self.mcr & mcr_out2 != 0) status |= msr_carrier;
+    return status;
+}
+
+test "the port answers the existence test a driver uses to find it" {
+    var written: [8]u8 = @splat(0);
+    var writer = std.Io.Writer.fixed(&written);
+    var port: Uart16550 = .{ .sink = &writer };
+    var one = port.device(0);
+
+    // Linux's 8250 writes this exact value and refuses the port unless the status reads 0x90:
+    // request to send and the second output, looped back as clear to send and carrier.
+    one.vtable.write(one.ctx, reg.mcr, .byte, mcr_loop | 0x0a);
+    try testing.expectEqual(@as(u64, 0x90), one.vtable.read(one.ctx, reg.msr, .byte) & 0xf0);
+
+    // Every control line comes back on its own status line.
+    one.vtable.write(one.ctx, reg.mcr, .byte, mcr_loop | mcr_dtr | mcr_out1);
+    try testing.expectEqual(@as(u64, msr_dsr | msr_ring), one.vtable.read(one.ctx, reg.msr, .byte));
+
+    // The control register reads back what was written, which the same driver saves and restores.
+    try testing.expectEqual(@as(u64, mcr_loop | mcr_dtr | mcr_out1), one.vtable.read(one.ctx, reg.mcr, .byte));
+
+    // Outside loopback the lines read as a cable that is plugged in. A console with no carrier
+    // blocks whoever opens it.
+    one.vtable.write(one.ctx, reg.mcr, .byte, 0);
+    try testing.expectEqual(@as(u64, msr_connected), one.vtable.read(one.ctx, reg.msr, .byte));
+    try std.testing.expect(msr_connected & msr_carrier != 0);
 }
