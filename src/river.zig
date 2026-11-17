@@ -14,9 +14,9 @@ const Bus = device.Bus;
 
 const Machine = @This();
 
-/// The context of the controller that drives the hart's machine external line. The next one is the
-/// supervisor's.
-const machine_context = 0;
+/// The context whose line the shared run loop drives. The cpu reads both contexts for itself,
+/// because the board drives one line for each privilege and that interface carries one.
+const machine_context = platform.machine_context;
 
 /// What the board is given. A flash file that is missing leaves that part of the flash erased, and
 /// no card leaves the slot empty.
@@ -126,6 +126,7 @@ pub fn create(gpa: std.mem.Allocator, soc: platform.Soc, board: platform.Board, 
     self.cpu.hart.ticks = ticks;
     self.clint = .{ .ticks = ticks, .harts = 1 };
     self.cpu.clint = &self.clint;
+    self.cpu.plic = &self.plic;
 
     var count: usize = 0;
     for (platform.devices(soc)) |entry| {

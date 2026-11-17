@@ -62,6 +62,12 @@ const supervisor_interrupts = bits(.{ .supervisor_software, .supervisor_timer, .
 const machine_interrupts = bits(.{ .machine_software, .machine_timer, .machine_external });
 const software_mip = supervisor_interrupts;
 
+/// The lines the machine drives into the hart. The controller has a context for each privilege,
+/// so the supervisor external line is one of them: a guest in supervisor mode hears a device
+/// through that line and cannot be given a machine one, because a machine interrupt is never
+/// delegated downwards.
+const driven = machine_interrupts | csr.bit(.supervisor_external);
+
 /// Every exception except the call from machine mode, which cannot be delegated.
 const delegable = 0xb3ff;
 
@@ -215,7 +221,7 @@ pub fn raise(self: *Hart, cause: csr.Cause, tval: u64) Trapped {
 }
 
 fn mipValue(self: *const Hart) u64 {
-    var value = (self.mip & software_mip) | (self.lines & machine_interrupts);
+    var value = (self.mip & software_mip) | (self.lines & driven);
     // Sstc: the supervisor timer is pending for as long as the time has reached `stimecmp`.
     if (self.now() >= self.stimecmp) value |= csr.bit(.supervisor_timer);
     return value;

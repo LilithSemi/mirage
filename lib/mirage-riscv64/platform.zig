@@ -31,6 +31,13 @@ pub const plic_sources = 5;
 pub const machine_external = 0xb;
 pub const supervisor_external = 0x9;
 
+/// The controller's contexts, in the order the device tree's `interrupts-extended` lists them.
+/// A machine external interrupt cannot be delegated downwards, so a supervisor guest hears a
+/// device only through the second one, and a machine that drove the first alone would reach an
+/// operating system with no device interrupts at all.
+pub const machine_context = 0;
+pub const supervisor_context = 1;
+
 pub const ram_base = 0x8000_0000;
 
 /// Where the first stage and the main firmware sit inside the flash, as the flash partitions give

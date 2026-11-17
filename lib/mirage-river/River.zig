@@ -31,9 +31,13 @@ quantum: u32 = 10_000,
 /// The timer and software interrupt source. Its answer is folded into the hart before each
 /// instruction, so a timer the guest armed arrives without anyone asking for it.
 clint: ?*device.Clint = null,
+/// The interrupt controller, which has a context for each privilege. Held here rather than
+/// reached through `setInterrupt`, because that carries one line and the board drives two.
+plic: ?*device.Plic = null,
 added: bool = false,
 
 const msi_mti = csr.bit(.machine_software) | csr.bit(.machine_timer);
+const external = csr.bit(.machine_external) | csr.bit(.supervisor_external);
 
 pub fn backend(self: *River) Backend {
     return .{ .ctx = self, .vtable = &vtable };
@@ -75,12 +79,23 @@ fn setInterrupt(ctx: *anyopaque, vcpu: Backend.VcpuId, level: bool) Backend.Erro
 }
 
 fn poll(self: *River) void {
-    const clint = self.clint orelse return;
-    const waiting = clint.pending(0);
-    var lines = self.hart.lines & ~msi_mti;
-    if (waiting.software) lines |= csr.bit(.machine_software);
-    if (waiting.timer) lines |= csr.bit(.machine_timer);
-    self.hart.lines = lines;
+    if (self.clint) |clint| {
+        const waiting = clint.pending(0);
+        var lines = self.hart.lines & ~msi_mti;
+        if (waiting.software) lines |= csr.bit(.machine_software);
+        if (waiting.timer) lines |= csr.bit(.machine_timer);
+        self.hart.lines = lines;
+    }
+    if (self.plic) |plic| {
+        // The board's controller has a context for each privilege, and a machine external
+        // interrupt cannot be delegated downwards. So a supervisor guest hears a device only
+        // through the second context, and driving the first alone reaches an operating system
+        // with no device interrupts at all.
+        var lines = self.hart.lines & ~external;
+        if (plic.signalled(platform.machine_context)) lines |= csr.bit(.machine_external);
+        if (plic.signalled(platform.supervisor_context)) lines |= csr.bit(.supervisor_external);
+        self.hart.lines = lines;
+    }
 }
 
 fn run(ctx: *anyopaque, vcpu: Backend.VcpuId) Backend.Error!Backend.Exit {
@@ -424,4 +439,41 @@ test "an idle hart with no timer set still comes back to its caller" {
     // Nobody armed either timer, so there is nothing to be carried to.
     try testing.expectEqual(@as(Backend.Exit, .wfi), try hv.run(0));
     try std.testing.expect(engine.hart.cycles < platform.timebaseHz(.ulx3s));
+}
+
+test "a device reaches a supervisor guest through the controller's own context" {
+    var rig: Hart.Rig = .{};
+    rig.init();
+    var engine: River = .{ .hart = rig.hart };
+    engine.hart.bus = &rig.bus;
+    var plic: device.Plic = .{ .sources = platform.plic_sources, .contexts = 2 };
+    engine.plic = &plic;
+    const hv = engine.backend();
+    _ = try hv.addVcpu();
+
+    // A supervisor guest with the external interrupt delegated to it and enabled, waiting on a
+    // `wfi` with a handler to land in.
+    engine.hart.privilege = .supervisor;
+    engine.hart.mideleg = csr.bit(.supervisor_external);
+    engine.hart.mie = csr.bit(.supervisor_external);
+    engine.hart.mstatus = Hart.status.sie;
+    engine.hart.stvec = platform.ram_base + 0x200;
+    rig.bus.write(platform.ram_base, .word, 0x1050_0073);
+    rig.bus.write(platform.ram_base + 0x200, .word, 0x1050_0073);
+    engine.hart.pc = platform.ram_base;
+
+    // The uart's source, as the board numbers it, let through to the supervisor context alone.
+    const source = platform.find(.delta_v1, "uart-16550").?.irq;
+    var gate = plic.device(platform.find(.delta_v1, "plic").?.base);
+    gate.vtable.write(gate.ctx, device.Plic.reg.priority(source), .word, 1);
+    gate.vtable.write(gate.ctx, device.Plic.reg.enable(platform.supervisor_context) + source / 8, .byte, @as(u64, 1) << @intCast(source % 8));
+    plic.raise(source);
+
+    _ = try hv.run(0);
+
+    // The guest took it as a supervisor external interrupt, not a machine one. The handler ran
+    // its own `wfi`, which retires, so the program counter sits just past it.
+    try testing.expectEqual(csr.interrupt(.supervisor_external), engine.hart.scause);
+    try testing.expectEqual(platform.ram_base + 0x204, engine.hart.pc);
+    try testing.expectEqual(Hart.Privilege.supervisor, engine.hart.privilege);
 }
