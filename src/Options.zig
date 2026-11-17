@@ -56,9 +56,13 @@ pub const usage =
     \\                        cores: gc1.n, gc1.mi, gc1.s, gc1.f, gc1.ma
     \\                        a size takes K, M or G, and an address takes 0x
     \\  --machine <name>      the machine to run, as `name,setting=value`
-    \\                        river[,soc=ulx3s|arty-s7]
+    \\                        river[,soc=delta-v1][,board=ulx3s|arty-s7]
+    \\                        the soc is the chip and the board is what it sits on, and the board
+    \\                        decides the memory and the clock. ulx3s by default
     \\                        a river board brings: maskrom, clint, plic, sram,
     \\                        uart-16550, sdhci, spi-nor
+    \\                        spi-nor takes image=, fsbl= and firmware=, and sdhci takes image=, the raw card
+    \\                        --disk <path> fills the card reader too, the same as sdhci,image=<path>
     \\  --trace <path>        write what the devices did, one json line each
     \\  --stop-on <text>      stop once the guest has printed this
     \\  --share <name>=<dir>  offer that directory under that name, read only
@@ -140,7 +144,7 @@ pci: bool = false,
 devices: [max_devices]Device = @splat(.{}),
 device_count: usize = 0,
 /// The machine to run, where a caller named one. Nothing named means the hypervisor this host
-/// has. The settings read the same way a device's do, so `river,soc=ulx3s` parses here.
+/// has. The settings read the same way a device's do, so `river,soc=delta-v1,board=ulx3s` parses here.
 machine: Device = .{},
 /// Where to write what the devices were asked to do. For a caller testing a driver rather than
 /// running a guest: the counts a run prints say how much happened, and this says what.
@@ -218,19 +222,27 @@ pub const known_devices = [_][]const u8{"glacier-pci"};
 /// The machines this program runs. A name that is not one of these is a machine nobody builds.
 pub const known_machines = [_][]const u8{"river"};
 
-/// The device names a board brings, which a caller may replace one of. They are the board's own
+/// The device names a SoC brings, which a caller may replace one of. They are the SoC's own
 /// names, so the list and the geometry cannot drift apart.
 pub fn boardDevice(name: []const u8) bool {
-    return riscv64.platform.find(.delta_v1_ulx3s, name) != null;
+    return riscv64.platform.find(.delta_v1, name) != null;
 }
 
-/// Which build of the board, from the `soc` setting. The smaller one by default, because it is
-/// the one a fixed layout fails to fit on.
+/// The SoC, from the `soc` setting. There is one so far, and it is what a caller who said nothing
+/// gets.
 pub fn soc(self: *const Options) error{UnknownSoc}!riscv64.platform.Soc {
-    const said = self.machine.get("soc") orelse return .delta_v1_ulx3s;
-    if (std.mem.eql(u8, said, "ulx3s") or std.mem.eql(u8, said, "delta-v1-ulx3s")) return .delta_v1_ulx3s;
-    if (std.mem.eql(u8, said, "arty-s7") or std.mem.eql(u8, said, "delta-v1-arty-s7")) return .delta_v1_arty_s7;
+    const said = self.machine.get("soc") orelse return .delta_v1;
+    if (std.mem.eql(u8, said, "delta-v1")) return .delta_v1;
     return error.UnknownSoc;
+}
+
+/// The board the SoC sits on, from the `board` setting. The smaller one by default, because it is
+/// the one a fixed layout fails to fit on.
+pub fn board(self: *const Options) error{UnknownBoard}!riscv64.platform.Board {
+    const said = self.machine.get("board") orelse return .ulx3s;
+    if (std.mem.eql(u8, said, "ulx3s")) return .ulx3s;
+    if (std.mem.eql(u8, said, "arty-s7")) return .arty_s7;
+    return error.UnknownBoard;
 }
 
 /// The device of this name the caller asked for, if they asked for one.
@@ -257,14 +269,16 @@ pub const Helper = union(enum) { path: []const u8, fd: std.posix.fd_t };
 /// A kernel interface, by the name it has or by a descriptor somebody already attached to it.
 pub const Interface = union(enum) { name: []const u8, fd: std.posix.fd_t };
 
-pub fn parse(args: []const [:0]const u8) !Options {
+/// Where `reading` ends up is the word of `args` that was being read, which is how a caller says what it
+/// could not use.
+pub fn parseAt(args: []const [:0]const u8, reading: *usize) !Options {
     var options: Options = .{};
     var gave_exits = false;
-    var index: usize = 0;
-    while (index < args.len) : (index += 2) {
-        if (index + 1 >= args.len) return error.MissingValue;
-        const name = args[index];
-        const value = args[index + 1];
+    reading.* = 0;
+    while (reading.* < args.len) : (reading.* += 2) {
+        if (reading.* + 1 >= args.len) return error.MissingValue;
+        const name = args[reading.*];
+        const value = args[reading.* + 1];
 
         if (std.mem.eql(u8, name, "--kernel")) {
             options.kernel = value;
@@ -389,6 +403,39 @@ pub fn parse(args: []const [:0]const u8) !Options {
     return options;
 }
 
+pub fn parse(args: []const [:0]const u8) !Options {
+    var reading: usize = 0;
+    return parseAt(args, &reading);
+}
+
+/// The options, or nothing after saying what was wrong with them and what the options are. The
+/// message names the word that was refused, so the caller does not have to guess which one it was.
+pub fn parseOrSay(args: []const [:0]const u8, out: *std.Io.Writer) !?Options {
+    var reading: usize = 0;
+    return parseAt(args, &reading) catch |err| {
+        const word = if (reading < args.len) args[reading] else "";
+        const value = if (reading + 1 < args.len) args[reading + 1] else "";
+        switch (err) {
+            error.UnknownOption => try out.print("there is no option called {s}\n\n", .{word}),
+            error.MissingValue => try out.print("{s} needs a value after it\n\n", .{word}),
+            error.UnknownMachine => {
+                try out.print("there is no machine called {s}, and this program runs:\n", .{machineName(value)});
+                for (known_machines) |each| try out.print("  {s}\n", .{each});
+                try out.writeAll("\n");
+            },
+            error.TooManyShares => try out.print("{s} was given more than {d} times\n\n", .{ word, max_shares }),
+            error.TooManyDevices => try out.print("{s} was given more than {d} times\n\n", .{ word, max_devices }),
+            error.InvalidCharacter, error.Overflow => try out.print("{s} takes a number, and {s} is not one\n\n", .{ word, value }),
+        }
+        try out.writeAll(usage);
+        return null;
+    };
+}
+
+fn machineName(value: []const u8) []const u8 {
+    return value[0 .. std.mem.indexOfScalar(u8, value, ',') orelse value.len];
+}
+
 /// Whether what the caller asked for cannot be done, said in words. True means it was said and
 /// nothing should be started.
 ///
@@ -439,6 +486,25 @@ pub fn complain(self: Options, out: *std.Io.Writer, cpu_room: u64) !bool {
             });
             return true;
         }
+    }
+
+    if (std.mem.eql(u8, self.machine.name, "river")) {
+        _ = self.soc() catch {
+            try out.print("there is no soc called {s}, and river has: delta-v1\n", .{self.machine.get("soc").?});
+            return true;
+        };
+        _ = self.board() catch {
+            try out.print("there is no board called {s}, and river runs on: ulx3s, arty-s7\n", .{self.machine.get("board").?});
+            return true;
+        };
+        // On this machine the card is the disk, so both options name the same file. Two different
+        // files is a caller who means one of them.
+        if (self.disk) |disk| if (self.asked("sdhci")) |reader| if (reader.get("image")) |image| {
+            if (!std.mem.eql(u8, disk, image)) {
+                try out.print("--disk {s} and --device sdhci,image={s} both fill the card reader, and they name different files\n", .{ disk, image });
+                return true;
+            }
+        };
     }
 
     for (self.devices[0..self.device_count]) |each| {
@@ -554,17 +620,86 @@ test "a card nobody could build is refused by what is wrong with it" {
     try std.testing.expect(std.mem.indexOf(u8, said.buffered(), "every row of the frame buffer") != null);
 }
 
-test "a caller names a machine and the board build it has" {
-    const options = try parse(&.{ "--machine", "river,soc=ulx3s" });
+test "a caller names a machine, its soc and its board" {
+    const options = try parse(&.{ "--machine", "river,soc=delta-v1,board=arty-s7" });
     try std.testing.expectEqualStrings("river", options.machine.name);
-    try std.testing.expectEqual(riscv64.platform.Soc.delta_v1_ulx3s, try options.soc());
+    try std.testing.expectEqual(riscv64.platform.Soc.delta_v1, try options.soc());
+    try std.testing.expectEqual(riscv64.platform.Board.arty_s7, try options.board());
 }
 
-test "a machine with no board build named takes the smaller board" {
+test "a machine with no soc or board named takes the delta v1 on the smaller board" {
     const options = try parse(&.{ "--machine", "river" });
-    // The smaller build is the one a fixed layout fails to fit on, so it is the one a caller who
+    // The smaller board is the one a fixed layout fails to fit on, so it is the one a caller who
     // said nothing gets and the one a test run by default covers.
-    try std.testing.expectEqual(riscv64.platform.Soc.delta_v1_ulx3s, try options.soc());
+    try std.testing.expectEqual(riscv64.platform.Soc.delta_v1, try options.soc());
+    try std.testing.expectEqual(riscv64.platform.Board.ulx3s, try options.board());
+}
+
+test "the old spelling that put a board in the soc is refused and the real names are told" {
+    var room: [512]u8 = undefined;
+    var said: std.Io.Writer = .fixed(&room);
+    const old = try parse(&.{ "--machine", "river,soc=ulx3s" });
+    try std.testing.expectError(error.UnknownSoc, old.soc());
+    try std.testing.expect(try old.complain(&said, 1));
+    try std.testing.expect(std.mem.indexOf(u8, said.buffered(), "no soc called ulx3s") != null);
+    try std.testing.expect(std.mem.indexOf(u8, said.buffered(), "delta-v1") != null);
+
+    var more: std.Io.Writer = .fixed(&room);
+    const wrong = try parse(&.{ "--machine", "river,board=zybo" });
+    try std.testing.expectError(error.UnknownBoard, wrong.board());
+    try std.testing.expect(try wrong.complain(&more, 1));
+    try std.testing.expect(std.mem.indexOf(u8, more.buffered(), "no board called zybo") != null);
+    try std.testing.expect(std.mem.indexOf(u8, more.buffered(), "ulx3s, arty-s7") != null);
+}
+
+test "an option nobody has is named in what the caller is told" {
+    var room: [8192]u8 = undefined;
+    var said: std.Io.Writer = .fixed(&room);
+    try std.testing.expect(try parseOrSay(&.{ "--machine", "river", "--drive", "/card" }, &said) == null);
+    try std.testing.expect(std.mem.indexOf(u8, said.buffered(), "there is no option called --drive") != null);
+    // The usage follows, so the caller sees the spelling that exists.
+    try std.testing.expect(std.mem.indexOf(u8, said.buffered(), "--disk <path>") != null);
+}
+
+test "a value that is not a number is named with its option" {
+    var room: [8192]u8 = undefined;
+    var said: std.Io.Writer = .fixed(&room);
+    try std.testing.expect(try parseOrSay(&.{ "--cpus", "many" }, &said) == null);
+    try std.testing.expect(std.mem.indexOf(u8, said.buffered(), "--cpus takes a number, and many is not one") != null);
+}
+
+test "a machine nobody builds is named, and so are the ones there are" {
+    var room: [8192]u8 = undefined;
+    var said: std.Io.Writer = .fixed(&room);
+    try std.testing.expect(try parseOrSay(&.{ "--machine", "nautilus,soc=x" }, &said) == null);
+    try std.testing.expect(std.mem.indexOf(u8, said.buffered(), "soc=x") == null);
+    try std.testing.expect(std.mem.indexOf(u8, said.buffered(), "no machine called nautilus, and") != null);
+    try std.testing.expect(std.mem.indexOf(u8, said.buffered(), "  river") != null);
+}
+
+test "good arguments are taken and nothing is said" {
+    var room: [64]u8 = undefined;
+    var said: std.Io.Writer = .fixed(&room);
+    const options = (try parseOrSay(&.{ "--machine", "river" }, &said)).?;
+    try std.testing.expectEqualStrings("river", options.machine.name);
+    try std.testing.expectEqual(@as(usize, 0), said.buffered().len);
+}
+
+test "the disk and the card reader's image are one card" {
+    var room: [512]u8 = undefined;
+    var said: std.Io.Writer = .fixed(&room);
+
+    const alone = try parse(&.{ "--machine", "river", "--disk", "/a.raw" });
+    try std.testing.expect(!try alone.complain(&said, 1));
+    try std.testing.expectEqualStrings("/a.raw", alone.disk.?);
+
+    // The same file twice is a caller saying one thing twice.
+    const same = try parse(&.{ "--machine", "river", "--disk", "/a.raw", "--device", "sdhci,image=/a.raw" });
+    try std.testing.expect(!try same.complain(&said, 1));
+
+    const differ = try parse(&.{ "--machine", "river", "--disk", "/a.raw", "--device", "sdhci,image=/b.raw" });
+    try std.testing.expect(try differ.complain(&said, 1));
+    try std.testing.expect(std.mem.indexOf(u8, said.buffered(), "name different files") != null);
 }
 
 test "a machine nobody builds is refused" {
@@ -598,15 +733,15 @@ test "a device that is not on the bridge does not ask for one" {
 }
 
 test "the board's whole device list fits" {
-    try std.testing.expect(riscv64.platform.devices(.delta_v1_ulx3s).len <= max_devices);
+    try std.testing.expect(riscv64.platform.devices(.delta_v1).len <= max_devices);
 }
 
 test "a named machine needs no kernel and a hypervisor guest still does" {
     var room: [64]u8 = undefined;
     var discard: std.Io.Writer.Discarding = .init(&room);
     const said = &discard.writer;
-    const board = try parse(&.{ "--machine", "river" });
-    try std.testing.expect(!try board.complain(said, 1));
+    const named = try parse(&.{ "--machine", "river" });
+    try std.testing.expect(!try named.complain(said, 1));
 
     const bare = try parse(&.{});
     try std.testing.expect(try bare.complain(said, 1));

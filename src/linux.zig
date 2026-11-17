@@ -299,11 +299,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []cons
         return;
     }
 
-    const options = Options.parse(args) catch |err| {
-        try say.print("bad arguments: {t}\n\n", .{err});
-        try say.writeAll(usage);
-        return;
-    };
+    const options = try Options.parseOrSay(args, say) orelse return;
     // A named machine runs on this program alone, so no hypervisor is opened for it.
     if (options.machine.name.len > 0) return river_machine.run(gpa, io, out, say, options);
     if (try options.complain(say, arch.platform.cpusThatFit(ram_base))) return;

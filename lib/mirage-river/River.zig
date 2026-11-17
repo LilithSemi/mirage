@@ -392,7 +392,7 @@ test "an idle hart is carried to its timer rather than waiting an exit at a time
     engine.hart.pc = platform.ram_base;
 
     // One second of this board's time, which is the timebase, and well past any quantum.
-    const due = platform.timebase_hz;
+    const due = platform.timebaseHz(.ulx3s);
     clint.mtimecmp[0] = due;
 
     const exit = try hv.run(0);
@@ -423,5 +423,5 @@ test "an idle hart with no timer set still comes back to its caller" {
 
     // Nobody armed either timer, so there is nothing to be carried to.
     try testing.expectEqual(@as(Backend.Exit, .wfi), try hv.run(0));
-    try std.testing.expect(engine.hart.cycles < platform.timebase_hz);
+    try std.testing.expect(engine.hart.cycles < platform.timebaseHz(.ulx3s));
 }

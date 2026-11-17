@@ -1,4 +1,4 @@
-//! Where a Delta board's devices sit, and how much memory each build of it has.
+//! Where a Delta SoC's devices sit, and what each board it runs on gives it in memory and clock.
 //!
 //! The numbers come from the generated device tree of the board, `delta_v1.dts`, which is what
 //! the gateware and the firmware are both built from. Where this file and that one disagree, that
@@ -8,12 +8,11 @@ const std = @import("std");
 const testing = @import("mirage-testing");
 const device = @import("mirage-device");
 
-/// Which build of the board. The two differ in the memory the fabric gives them, and the firmware
-/// has to fit either.
-pub const Soc = enum {
-    delta_v1_ulx3s,
-    delta_v1_arty_s7,
-};
+/// The system on a chip: its core and the devices around it. One SoC runs on more than one board.
+pub const Soc = enum { delta_v1 };
+
+/// The board the SoC sits on. It decides the memory and the clock, and not the device map.
+pub const Board = enum { ulx3s, arty_s7 };
 
 /// One device of a board: the name a caller writes after `--device`, where it answers, how wide
 /// its window is, and the interrupt it sends. An interrupt of zero means it sends none.
@@ -23,9 +22,6 @@ pub const Entry = struct {
     len: u64,
     irq: u32 = 0,
 };
-
-/// Both the clock the hart counts at and the rate the time register advances at.
-pub const timebase_hz = 25_000_000;
 
 /// Sources the controller is built with.
 pub const plic_sources = 5;
@@ -52,12 +48,12 @@ const delta_v1 = [_]Entry{
     .{ .name = "spi-nor", .base = 0x2000_0000, .len = 16 * 1024 * 1024 },
 };
 
-/// The devices a board has, before a caller adds one or replaces one. Both builds have the same
-/// devices, so the list does not depend on which one it is, and taking the board anyway keeps a
-/// caller from assuming that stays true.
+/// The devices a SoC has, before a caller adds one or replaces one. Every board that carries the
+/// SoC has these devices at these addresses.
 pub fn devices(soc: Soc) []const Entry {
-    _ = soc;
-    return &delta_v1;
+    return switch (soc) {
+        .delta_v1 => &delta_v1,
+    };
 }
 
 pub fn find(soc: Soc, name: []const u8) ?Entry {
@@ -67,24 +63,48 @@ pub fn find(soc: Soc, name: []const u8) ?Entry {
     return null;
 }
 
-pub fn ramBytes(soc: Soc) u64 {
-    return switch (soc) {
-        .delta_v1_ulx3s => 32 * 1024 * 1024,
-        .delta_v1_arty_s7 => 256 * 1024 * 1024,
+/// The main memory the board has, at `ram_base`.
+pub fn ramBytes(board: Board) u64 {
+    return switch (board) {
+        .ulx3s => 32 * 1024 * 1024,
+        .arty_s7 => 256 * 1024 * 1024,
     };
 }
 
-test "each build of the board says how much memory it has" {
-    try testing.expectEqual(@as(u64, 32 * 1024 * 1024), ramBytes(.delta_v1_ulx3s));
-    try testing.expectEqual(@as(u64, 256 * 1024 * 1024), ramBytes(.delta_v1_arty_s7));
+/// Both the clock the hart counts at and the rate the time register advances at. The SoC's timer
+/// counts core clock cycles, so this is the core clock of the board.
+///
+/// The numbers come from each board's generated device tree, `timebase-frequency` in
+/// `ulx3s-delta-v1/33mhz/river.dts` and `arty-delta-v1/delta_v1.dts`. They move: River's goal is
+/// 40 MHz on the ULX3S and 50 MHz on the Arty, so these are today's builds and not constants.
+pub fn timebaseHz(board: Board) u64 {
+    return switch (board) {
+        .ulx3s => 33_333_333,
+        .arty_s7 => 40_000_000,
+    };
+}
 
-    // The firmware's layout is fixed, so the smaller build is the one that finds a layout that
-    // does not fit. A model with only the larger build could not show that.
-    try std.testing.expect(ramBytes(.delta_v1_ulx3s) < ramBytes(.delta_v1_arty_s7));
+test "each board says how much memory it has" {
+    // From the `reg` of the memory node in each board's device tree: 0x200_0000 and 0x1000_0000.
+    try testing.expectEqual(@as(u64, 0x200_0000), ramBytes(.ulx3s));
+    try testing.expectEqual(@as(u64, 0x1000_0000), ramBytes(.arty_s7));
+
+    // The firmware's layout is fixed, so the smaller board is the one that finds a layout that
+    // does not fit. A model with only the larger board could not show that.
+    try std.testing.expect(ramBytes(.ulx3s) < ramBytes(.arty_s7));
+}
+
+test "each board has the clock of its own device tree" {
+    // From `timebase-frequency` in each board's generated tree.
+    try testing.expectEqual(@as(u64, 33_333_333), timebaseHz(.ulx3s));
+    try testing.expectEqual(@as(u64, 40_000_000), timebaseHz(.arty_s7));
+    // The 25 MHz of the first ULX3S build is the oscillator that feeds the PLL, not a timebase.
+    try std.testing.expect(timebaseHz(.ulx3s) != 25_000_000);
+    try std.testing.expect(timebaseHz(.ulx3s) != timebaseHz(.arty_s7));
 }
 
 test "no two device windows overlap" {
-    const list = devices(.delta_v1_ulx3s);
+    const list = devices(.delta_v1);
     for (list, 0..) |one, index| {
         // A window of no width sits apart from everything, so it would pass the test below while
         // answering for no address at all.
@@ -102,7 +122,7 @@ test "no two device windows overlap" {
 }
 
 test "the firmware is where the flash partitions say it is" {
-    const flash = find(.delta_v1_ulx3s, "spi-nor").?;
+    const flash = find(.delta_v1, "spi-nor").?;
     try testing.expectEqual(@as(u64, 0x2000_0000), flash.base);
     try testing.expectEqual(@as(u64, 16 * 1024 * 1024), flash.len);
 
@@ -114,12 +134,12 @@ test "the firmware is where the flash partitions say it is" {
 }
 
 test "the uart and the card reader are the two sources the firmware uses" {
-    try testing.expectEqual(@as(u32, 1), find(.delta_v1_ulx3s, "uart-16550").?.irq);
-    try testing.expectEqual(@as(u32, 2), find(.delta_v1_ulx3s, "sdhci").?.irq);
+    try testing.expectEqual(@as(u32, 1), find(.delta_v1, "uart-16550").?.irq);
+    try testing.expectEqual(@as(u32, 2), find(.delta_v1, "sdhci").?.irq);
     // Every source the controller answers for has to be one it was built with.
-    for (devices(.delta_v1_ulx3s)) |one| try std.testing.expect(one.irq <= plic_sources);
+    for (devices(.delta_v1)) |one| try std.testing.expect(one.irq <= plic_sources);
 }
 
 test "a name the board does not have is not found" {
-    try std.testing.expect(find(.delta_v1_ulx3s, "virtio-net") == null);
+    try std.testing.expect(find(.delta_v1, "virtio-net") == null);
 }

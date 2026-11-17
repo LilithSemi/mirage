@@ -309,10 +309,12 @@ pub fn build(b: *std.Build) void {
             }),
         });
         // The River machine, with the always-on program and the gate that needs a flash image. The
-        // gate skips with no `-Dflash=`, and the image stays outside the repository.
+        // gates skip with no `-Dflash=` or `-Dcard=`, and the images stay outside the repository.
         const flash_path = b.option([]const u8, "flash", "A flash image for the River firmware gate") orelse "";
+        const card_path = b.option([]const u8, "card", "A raw SD card image for the River boot gate") orelse "";
         const river_options = b.addOptions();
         river_options.addOption([]const u8, "flash", flash_path);
+        river_options.addOption([]const u8, "card", card_path);
         const river_tests = b.addTest(.{
             .name = "river",
             .root_module = b.createModule(.{
@@ -332,7 +334,7 @@ pub fn build(b: *std.Build) void {
         const run_river_tests = b.addRunArtifact(river_tests);
         run_river_tests.skip_foreign_checks = true;
         test_step.dependOn(&run_river_tests.step);
-        b.step("test-river", "Run a River machine, and Weir's first stage when -Dflash= names an image")
+        b.step("test-river", "Run a River machine, and Weir when -Dflash= names a flash image and -Dcard= a card")
             .dependOn(&run_river_tests.step);
 
         const run_option_tests = b.addRunArtifact(option_tests);
