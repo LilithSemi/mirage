@@ -1,0 +1,351 @@
+//! A hart behind the backend interface, so nothing above learns whether a hypervisor or this
+//! model is under it.
+//!
+//! This backend serves the bus itself, so it never sends an access out as an exit. The exits it
+//! does send are a quantum that ran out and a `wfi`.
+
+const std = @import("std");
+const testing = @import("mirage-testing");
+const device = @import("mirage-device");
+const riscv64 = @import("mirage-riscv64");
+const Backend = @import("mirage-backend").Backend;
+
+const Clock = @import("Clock.zig");
+const Hart = @import("Hart.zig");
+
+const csr = riscv64.csr;
+const platform = riscv64.platform;
+
+const River = @This();
+
+hart: Hart,
+/// Instructions to run before coming back, so whoever runs this can poll its devices and check
+/// its deadline. An exit here is a quantum and not a memory access.
+///
+/// An exit costs about as much as a few hundred instructions, so a quantum of ten thousand keeps
+/// that cost small. The shared loop only sees a device between exits, and at the clock rate of
+/// `Clock` ten thousand instructions are a few milliseconds of guest time at most, so an
+/// interrupt from a device is late by less than a timer tick. A budget of `1 << 32` exits is
+/// never the limit.
+quantum: u32 = 10_000,
+/// The timer and software interrupt source. Its answer is folded into the hart before each
+/// instruction, so a timer the guest armed arrives without anyone asking for it.
+clint: ?*device.Clint = null,
+added: bool = false,
+
+const msi_mti = csr.bit(.machine_software) | csr.bit(.machine_timer);
+
+pub fn backend(self: *River) Backend {
+    return .{ .ctx = self, .vtable = &vtable };
+}
+
+const vtable: Backend.VTable = .{
+    .setInterrupt = setInterrupt,
+    .addVcpu = addVcpu,
+    .run = run,
+    .completeMmioRead = completeMmioRead,
+    .setRegister = setRegister,
+    .getRegister = getRegister,
+};
+
+fn cast(ctx: *anyopaque) *River {
+    return @ptrCast(@alignCast(ctx));
+}
+
+fn check(self: *const River, vcpu: Backend.VcpuId) Backend.Error!void {
+    if (!self.added or vcpu != 0) return Backend.Error.NoSuchVcpu;
+}
+
+fn addVcpu(ctx: *anyopaque) Backend.Error!Backend.VcpuId {
+    const self = cast(ctx);
+    if (self.added) return Backend.Error.TooManyVcpus;
+    self.added = true;
+    return 0;
+}
+
+fn setInterrupt(ctx: *anyopaque, vcpu: Backend.VcpuId, level: bool) Backend.Error!void {
+    const self = cast(ctx);
+    try self.check(vcpu);
+    const line = csr.bit(.machine_external);
+    if (level) {
+        self.hart.lines |= line;
+    } else {
+        self.hart.lines &= ~line;
+    }
+}
+
+fn poll(self: *River) void {
+    const clint = self.clint orelse return;
+    const waiting = clint.pending(0);
+    var lines = self.hart.lines & ~msi_mti;
+    if (waiting.software) lines |= csr.bit(.machine_software);
+    if (waiting.timer) lines |= csr.bit(.machine_timer);
+    self.hart.lines = lines;
+}
+
+fn run(ctx: *anyopaque, vcpu: Backend.VcpuId) Backend.Error!Backend.Exit {
+    const self = cast(ctx);
+    try self.check(vcpu);
+
+    var left = self.quantum;
+    while (left > 0) : (left -= 1) {
+        self.poll();
+        switch (self.hart.step()) {
+            .idle => return .wfi,
+            .ran, .trapped, .interrupted => {},
+        }
+    }
+    return .interrupted;
+}
+
+fn completeMmioRead(ctx: *anyopaque, vcpu: Backend.VcpuId, value: u64) Backend.Error!void {
+    _ = value;
+    try cast(ctx).check(vcpu);
+    return Backend.Error.HypervisorFault;
+}
+
+fn setRegister(ctx: *anyopaque, vcpu: Backend.VcpuId, reg: Backend.Register, value: u64) Backend.Error!void {
+    const self = cast(ctx);
+    try self.check(vcpu);
+    const one = switch (reg) {
+        .riscv64 => |named| named,
+        else => return Backend.Error.NoSuchRegister,
+    };
+    const hart = &self.hart;
+    switch (one) {
+        .pc => hart.pc = value,
+        .a0 => hart.set(10, value),
+        .a1 => hart.set(11, value),
+        .mcause => hart.mcause = value,
+        .mtval => hart.mtval = value,
+        .mepc => hart.mepc = value,
+    }
+}
+
+fn getRegister(ctx: *anyopaque, vcpu: Backend.VcpuId, reg: Backend.Register) Backend.Error!u64 {
+    const self = cast(ctx);
+    try self.check(vcpu);
+    const one = switch (reg) {
+        .riscv64 => |named| named,
+        else => return Backend.Error.NoSuchRegister,
+    };
+    const hart = &self.hart;
+    return switch (one) {
+        .pc => hart.pc,
+        .a0 => hart.get(10),
+        .a1 => hart.get(11),
+        .mcause => hart.mcause,
+        .mtval => hart.mtval,
+        .mepc => hart.mepc,
+    };
+}
+
+/// The base of RAM holds `count` nops. An `addi x0, x0, 0` is 0x0000_0013 by the I-type layout:
+/// opcode 0x13 and every other field zero.
+fn nops(rig: *Hart.Rig, count: usize) void {
+    for (0..count) |index| rig.bus.write(platform.ram_base + 4 * index, .word, 0x0000_0013);
+}
+
+fn riverOf(rig: *Hart.Rig) River {
+    return .{ .hart = rig.hart };
+}
+
+test "a river backend has one vcpu and refuses a second" {
+    var rig: Hart.Rig = .{};
+    rig.init();
+    var river = riverOf(&rig);
+    const hv = river.backend();
+
+    try testing.expectError(Backend.Error.NoSuchVcpu, hv.run(0));
+    try testing.expectEqual(@as(Backend.VcpuId, 0), try hv.addVcpu());
+    try testing.expectError(Backend.Error.TooManyVcpus, hv.addVcpu());
+    try testing.expectError(Backend.Error.NoSuchVcpu, hv.run(1));
+}
+
+test "the six riscv registers reach the hart and another architecture's register is refused" {
+    var rig: Hart.Rig = .{};
+    rig.init();
+    var river = riverOf(&rig);
+    const hv = river.backend();
+    const id = try hv.addVcpu();
+
+    const all = [_]struct { riscv64.Register, u64 }{
+        .{ .pc, 0x8000_1000 },
+        .{ .a0, 0x11 },
+        .{ .a1, 0x22 },
+        .{ .mcause, 0x33 },
+        .{ .mtval, 0x44 },
+        .{ .mepc, 0x55 },
+    };
+    for (all) |one| try hv.setRegister(id, .{ .riscv64 = one[0] }, one[1]);
+    for (all) |one| try testing.expectEqual(one[1], try hv.getRegister(id, .{ .riscv64 = one[0] }));
+
+    // The names are the registers the architecture gives them: a0 and a1 are x10 and x11.
+    try testing.expectEqual(@as(u64, 0x11), river.hart.x[10]);
+    try testing.expectEqual(@as(u64, 0x22), river.hart.x[11]);
+    try testing.expectEqual(@as(u64, 0x8000_1000), river.hart.pc);
+    try testing.expectEqual(@as(u64, 0x33), river.hart.mcause);
+    try testing.expectEqual(@as(u64, 0x44), river.hart.mtval);
+    try testing.expectEqual(@as(u64, 0x55), river.hart.mepc);
+
+    try testing.expectError(Backend.Error.NoSuchRegister, hv.setRegister(id, .{ .arm64 = .pc }, 9));
+    try testing.expectError(Backend.Error.NoSuchRegister, hv.getRegister(id, .{ .arm64 = .pc }));
+    try testing.expectError(Backend.Error.NoSuchRegister, hv.setRegister(id, .{ .x86_64 = .rip }, 9));
+    try testing.expectError(Backend.Error.NoSuchRegister, hv.getRegister(id, .{ .x86_64 = .rip }));
+    // The refused writes touched nothing.
+    try testing.expectEqual(@as(u64, 0x8000_1000), try hv.getRegister(id, .{ .riscv64 = .pc }));
+    try testing.expectEqual(@as(u64, 0x11), try hv.getRegister(id, .{ .riscv64 = .a0 }));
+}
+
+test "a run ends with a quantum exit after exactly quantum instructions" {
+    var rig: Hart.Rig = .{};
+    rig.init();
+    nops(&rig, 32);
+    var river = riverOf(&rig);
+    river.quantum = 5;
+    const hv = river.backend();
+    const id = try hv.addVcpu();
+
+    try testing.expectEqual(@as(Backend.Exit, .interrupted), try hv.run(id));
+    // Five instructions of four bytes each.
+    try testing.expectEqual(@as(u64, platform.ram_base + 20), river.hart.pc);
+    try testing.expectEqual(@as(u64, 5), river.hart.instret);
+
+    try testing.expectEqual(@as(Backend.Exit, .interrupted), try hv.run(id));
+    try testing.expectEqual(@as(u64, platform.ram_base + 40), river.hart.pc);
+}
+
+test "a wfi ends the run with a wfi exit and the next run carries on past it" {
+    var rig: Hart.Rig = .{};
+    rig.init();
+    // wfi is 0x1050_0073 in the privileged specification.
+    rig.bus.write(platform.ram_base, .word, 0x1050_0073);
+    rig.bus.write(platform.ram_base + 4, .word, 0x0000_0013);
+    rig.bus.write(platform.ram_base + 8, .word, 0x0000_0013);
+    var river = riverOf(&rig);
+    river.quantum = 2;
+    const hv = river.backend();
+    const id = try hv.addVcpu();
+
+    try testing.expectEqual(@as(Backend.Exit, .wfi), try hv.run(id));
+    try testing.expectEqual(@as(u64, platform.ram_base + 4), river.hart.pc);
+    try testing.expectEqual(@as(Backend.Exit, .interrupted), try hv.run(id));
+    try testing.expectEqual(@as(u64, platform.ram_base + 12), river.hart.pc);
+}
+
+test "the external line takes a trap only when mie and mstatus allow it" {
+    var rig: Hart.Rig = .{};
+    rig.init();
+    nops(&rig, 32);
+    var river = riverOf(&rig);
+    river.quantum = 3;
+    const hv = river.backend();
+    const id = try hv.addVcpu();
+    const handler = platform.ram_base + 0x400;
+    river.hart.mtvec = handler;
+
+    // The line is up, but MEIE and MIE are clear.
+    try hv.setInterrupt(id, true);
+    _ = try hv.run(id);
+    try testing.expectEqual(@as(u64, 0), river.hart.mcause);
+    try testing.expectEqual(@as(u64, platform.ram_base + 12), river.hart.pc);
+
+    // MEIE alone is not enough in machine mode.
+    river.hart.mie = csr.bit(.machine_external);
+    _ = try hv.run(id);
+    try testing.expectEqual(@as(u64, 0), river.hart.mcause);
+
+    // With both set the next step takes the trap: cause is bit 63 and interrupt number 11.
+    river.hart.mstatus |= Hart.status.mie;
+    const here = river.hart.pc;
+    river.quantum = 1;
+    _ = try hv.run(id);
+    try testing.expectEqual(@as(u64, 0x8000_0000_0000_000b), river.hart.mcause);
+    try testing.expectEqual(here, river.hart.mepc);
+    try testing.expectEqual(@as(u64, handler), river.hart.pc);
+    // The trap cleared MIE, so the line that is still up does not trap again.
+    try testing.expectEqual(@as(u64, 0), river.hart.mstatus & Hart.status.mie);
+}
+
+test "lowering the external line stops the interrupt" {
+    var rig: Hart.Rig = .{};
+    rig.init();
+    nops(&rig, 8);
+    var river = riverOf(&rig);
+    river.quantum = 1;
+    const hv = river.backend();
+    const id = try hv.addVcpu();
+    river.hart.mtvec = platform.ram_base + 0x400;
+    river.hart.mie = csr.bit(.machine_external);
+    river.hart.mstatus |= Hart.status.mie;
+
+    try hv.setInterrupt(id, true);
+    try hv.setInterrupt(id, false);
+    _ = try hv.run(id);
+    try testing.expectEqual(@as(u64, 0), river.hart.mcause);
+    try testing.expectEqual(@as(u64, platform.ram_base + 4), river.hart.pc);
+}
+
+test "an mmio completion is a fault because this backend serves the bus itself" {
+    var rig: Hart.Rig = .{};
+    rig.init();
+    var river = riverOf(&rig);
+    const hv = river.backend();
+    const id = try hv.addVcpu();
+
+    try testing.expectError(Backend.Error.HypervisorFault, hv.completeMmioRead(id, 1));
+}
+
+test "a timer the guest armed in the clint arrives, and a later deadline does not" {
+    var rig: Hart.Rig = .{};
+    rig.init();
+    nops(&rig, 64);
+    var river = riverOf(&rig);
+    var clock: Clock = .{ .hart = &river.hart };
+    river.hart.ticks = clock.ticks();
+    var clint: device.Clint = .{ .ticks = clock.ticks(), .harts = 1 };
+    river.clint = &clint;
+    river.quantum = 1;
+    const hv = river.backend();
+    const id = try hv.addVcpu();
+    river.hart.mtvec = platform.ram_base + 0x80;
+    river.hart.mie = csr.bit(.machine_timer);
+    river.hart.mstatus |= Hart.status.mie;
+
+    // A nop costs `Clock.cycles.simple` cycles, so three nops are 42 and the deadline of 50 is
+    // due once the fourth has retired.
+    clint.mtimecmp[0] = 3 * Clock.cycles.simple + 8;
+    for (0..3) |_| _ = try hv.run(id);
+    try testing.expectEqual(@as(u64, 0), river.hart.mcause);
+    _ = try hv.run(id);
+    try testing.expectEqual(@as(u64, 0), river.hart.mcause);
+    _ = try hv.run(id);
+    try testing.expectEqual(@as(u64, 0x8000_0000_0000_0007), river.hart.mcause);
+
+    // Moving the deadline away drops the level, so a hart that can take it again does not.
+    clint.mtimecmp[0] = std.math.maxInt(u64);
+    river.hart.mstatus |= Hart.status.mie;
+    river.hart.mcause = 0;
+    _ = try hv.run(id);
+    try testing.expectEqual(@as(u64, 0), river.hart.mcause);
+}
+
+test "a software interrupt from the clint arrives as the machine software interrupt" {
+    var rig: Hart.Rig = .{};
+    rig.init();
+    nops(&rig, 8);
+    var river = riverOf(&rig);
+    var clock: Clock = .{ .hart = &river.hart };
+    var clint: device.Clint = .{ .ticks = clock.ticks(), .harts = 1 };
+    river.clint = &clint;
+    river.quantum = 1;
+    const hv = river.backend();
+    const id = try hv.addVcpu();
+    river.hart.mtvec = platform.ram_base + 0x400;
+    river.hart.mie = csr.bit(.machine_software);
+    river.hart.mstatus |= Hart.status.mie;
+
+    clint.software[0] = true;
+    _ = try hv.run(id);
+    try testing.expectEqual(@as(u64, 0x8000_0000_0000_0003), river.hart.mcause);
+}

@@ -252,6 +252,21 @@ pub fn build(b: *std.Build) void {
         });
     } else null;
 
+    // The emulated cpu of a River machine. Hosted only, like the jit, because it takes the decoder.
+    const river: ?*std.Build.Module = if (has_os) made: {
+        const vulcan = b.dependency("vulcan", .{
+            .target = target,
+            .optimize = optimize,
+        });
+        break :made add.lib("mirage-river", &.{
+            .{ .name = "mirage-backend", .module = backend },
+            .{ .name = "mirage-device", .module = device },
+            .{ .name = "mirage-memory", .module = memory },
+            .{ .name = "mirage-riscv64", .module = riscv64 },
+            .{ .name = "vulcan-target", .module = vulcan.module("vulcan-target") },
+        });
+    } else null;
+
     if (has_os) {
         const mirage = b.addExecutable(.{
             .name = "mirage",
@@ -273,6 +288,7 @@ pub fn build(b: *std.Build) void {
                     .{ .name = "mirage-session", .module = session },
                     .{ .name = "mirage-fs", .module = filesystem },
                     .{ .name = "mirage-jit", .module = jit.? },
+                    .{ .name = "mirage-river", .module = river.? },
                 },
             }),
         });
