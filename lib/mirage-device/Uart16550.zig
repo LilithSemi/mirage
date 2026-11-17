@@ -17,6 +17,10 @@ const Uart16550 = @This();
 
 pub const len = 8;
 
+/// Bytes the port holds for the guest. A person types far slower than a guest reads, and a run
+/// that is fed from a file is read a chunk at a time, so this only has to cover one pump.
+pub const input_room = 256;
+
 /// The registers this port exposes, by offset from the base port address.
 const reg = struct {
     /// Transmit holding register (write) / receive buffer register (read).
@@ -43,6 +47,16 @@ const reg = struct {
 const lsr_ready: u64 = 0x60;
 
 /// `UART_IER_THRI`: the guest wants an interrupt when the transmitter is free.
+/// `UART_LSR_DR`: a byte the guest has not read yet is waiting in the receive register.
+const lsr_data: u64 = 0x01;
+
+/// `UART_IER_RDI`: the guest wants an interrupt when a byte arrives.
+const ier_rdi: u8 = 0x01;
+
+/// `UART_IIR_RDI`: the identification register's code for a byte having arrived. It outranks the
+/// transmitter being free, which is the order a real port reports them in.
+const iir_rdi: u8 = 0x04;
+
 const ier_thri: u8 = 0x02;
 
 /// `UART_IIR_THRI`: the identification register's code for a transmitter-empty interrupt.
@@ -55,6 +69,10 @@ const iir_none: u8 = 0x01;
 const lcr_dlab: u8 = 0x80;
 
 sink: *std.Io.Writer,
+/// Bytes somebody typed that the guest has not read. A console nobody can type at is a console
+/// a shell cannot be used from, so the port holds what arrives until the guest asks for it.
+typed: [input_room]u8 = @splat(0),
+held: usize = 0,
 /// Something to watch the guest say, and whether it has said it yet. A caller testing a guest
 /// runs it until it prints a thing it knows rather than until a clock runs out, which is the
 /// difference between a test that takes a second and one that takes a minute.
@@ -96,7 +114,28 @@ pub fn device(self: *Uart16550, port: u64) Bus.Device {
 /// question is whether the guest asked to hear about it. The run loop reads this and moves
 /// the port's interrupt line to match.
 pub fn signalling(self: *const Uart16550) bool {
+    if (self.held > 0 and self.ier & ier_rdi != 0) return true;
     return self.ier & ier_thri != 0;
+}
+
+/// Give the port bytes somebody typed. Returns how many it took: a guest that is not reading
+/// fills the port, and a caller that dropped the rest in silence would lose keystrokes.
+pub fn hears(self: *Uart16550, bytes: []const u8) usize {
+    const room = self.typed.len - self.held;
+    const taken = @min(room, bytes.len);
+    @memcpy(self.typed[self.held..][0..taken], bytes[0..taken]);
+    self.held += taken;
+    return taken;
+}
+
+/// The next byte the guest reads out of the receive register. A port with nothing waiting reads
+/// zero, which is what a real one does with an empty receiver.
+fn take(self: *Uart16550) u64 {
+    if (self.held == 0) return 0;
+    const byte = self.typed[0];
+    std.mem.copyForwards(u8, self.typed[0 .. self.held - 1], self.typed[1..self.held]);
+    self.held -= 1;
+    return byte;
 }
 
 /// An adapter for the run loop's poll path. The loop raises GSI `intid` when the
@@ -115,16 +154,20 @@ fn read(ctx: *anyopaque, offset: u64, size: Bus.Size) u64 {
     _ = size;
     const self: *Uart16550 = @ptrCast(@alignCast(ctx));
     return switch (offset) {
-        reg.lsr => lsr_ready,
-        reg.thr => if (self.dlab()) self.divisor_low else 0,
+        reg.lsr => lsr_ready | (if (self.held > 0) lsr_data else 0),
+        reg.thr => if (self.dlab()) self.divisor_low else self.take(),
         reg.ier => if (self.dlab()) self.divisor_high else self.ier,
-        // The one interrupt this port raises is the transmitter going free. Reading the
-        // identification register is how the driver's handler learns what to service and
-        // clears it; the transmitter is free again at once, so the next read says so too.
-        reg.iir_fcr => if (self.signalling()) iir_thri else iir_none,
+        // Reading the identification register is how a driver's handler learns what to service
+        // and clears it. A byte that arrived outranks the transmitter going free, and the
+        // transmitter is free again at once, so the next read says so too.
+        reg.iir_fcr => if (self.held > 0 and self.ier & ier_rdi != 0)
+            iir_rdi
+        else if (self.ier & ier_thri != 0)
+            iir_thri
+        else
+            iir_none,
         reg.lcr => self.lcr,
         reg.scr => self.scratch,
-        // RBR (offset 0) returns 0: this port carries no input.
         reg.mcr, reg.msr => 0,
         else => 0,
     };
@@ -241,4 +284,35 @@ test "the divisor a driver writes goes to the latch and not to the console" {
     try testing.expectEqual(@as(u64, ier_thri), one.vtable.read(one.ctx, reg.ier, .byte));
     // The line control register reads back what was written, which is how a probe finds the port.
     try testing.expectEqual(@as(u64, 3), one.vtable.read(one.ctx, reg.lcr, .byte));
+}
+
+test "a byte somebody typed waits in the port until the guest reads it" {
+    var written: [8]u8 = @splat(0);
+    var writer = std.Io.Writer.fixed(&written);
+    var port: Uart16550 = .{ .sink = &writer };
+    var one = port.device(0);
+
+    // Nothing waiting: the line status says so and the receive register reads zero.
+    try testing.expectEqual(@as(u64, 0), one.vtable.read(one.ctx, reg.lsr, .byte) & lsr_data);
+    try testing.expectEqual(@as(u64, 0), one.vtable.read(one.ctx, reg.thr, .byte));
+
+    try testing.expectEqual(@as(usize, 2), port.hears("hi"));
+    try testing.expectEqual(@as(u64, lsr_data), one.vtable.read(one.ctx, reg.lsr, .byte) & lsr_data);
+    try testing.expectEqual(@as(u64, 'h'), one.vtable.read(one.ctx, reg.thr, .byte));
+    try testing.expectEqual(@as(u64, 'i'), one.vtable.read(one.ctx, reg.thr, .byte));
+    try testing.expectEqual(@as(u64, 0), one.vtable.read(one.ctx, reg.lsr, .byte) & lsr_data);
+
+    // A guest that asked to hear about an arrival is told, and the identification register names
+    // the arrival ahead of the transmitter being free.
+    one.vtable.write(one.ctx, reg.ier, .byte, ier_rdi | ier_thri);
+    try testing.expectEqual(@as(u64, iir_thri), one.vtable.read(one.ctx, reg.iir_fcr, .byte));
+    _ = port.hears("x");
+    try std.testing.expect(port.signalling());
+    try testing.expectEqual(@as(u64, iir_rdi), one.vtable.read(one.ctx, reg.iir_fcr, .byte));
+
+    // The port holds what it can and says how much, rather than losing the rest quietly.
+    var flood: [input_room + 4]u8 = @splat('z');
+    _ = one.vtable.read(one.ctx, reg.thr, .byte);
+    try testing.expectEqual(@as(usize, input_room), port.hears(&flood));
+    try testing.expectEqual(@as(usize, 0), port.hears("more"));
 }
