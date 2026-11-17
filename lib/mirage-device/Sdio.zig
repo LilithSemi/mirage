@@ -17,11 +17,20 @@
 //! timeout. CMD9 is the one that matters, because the driver reads the capacity in stand-by
 //! and a card that answered it in transfer state would hide a driver that reads it too late.
 //!
-//! This file holds the identification sequence. A command that carries data is not answered yet.
+//! The data path is DMA. With CMD[11] clear, ADMA_ADDR is the address of one buffer and BLK_SIZE
+//! times BLK_COUNT is its length. With CMD[11] set, ADMA_ADDR is a table of eight byte
+//! descriptors, the way the Linux driver sends it: word 0 is the buffer address, and word 1 has
+//! the byte length in bits 15:0 and the end flag in bit 31. Either way the transfer is a stream
+//! of bytes between the card and the buffers in order, so a block of the card can be split
+//! between two buffers. The card moves a transfer to or from guest memory before the write to
+//! CMD returns, and data done means the bytes are already there. The programmed data path
+//! through the DATA register has no model.
 
 const std = @import("std");
 const testing = @import("mirage-testing");
 const Bus = @import("Bus.zig");
+const GuestMemory = @import("mirage-memory").GuestMemory;
+const Service = @import("../mirage-device.zig").Service;
 
 const Sdio = @This();
 
@@ -47,10 +56,22 @@ pub const reg = struct {
     pub const adma_err_addr = 0x88;
 };
 
+/// What ADMA_ERR says about the first error of a transfer.
+pub const adma_error = struct {
+    pub const none = 0;
+    pub const fetch = 1;
+    pub const transfer = 3;
+};
+
 pub const int = struct {
     pub const cmd_done = 0x01;
+    pub const data_done = 0x02;
+    pub const data_crc = 0x08;
     pub const cmd_timeout = 0x10;
-    /// Every bit the register has. The data bits are set by the transfers, which come later.
+    pub const write_err = 0x20;
+    pub const adma_err = 0x80;
+    pub const data_timeout = 0x100;
+    /// Every bit the register has.
     pub const mask = 0x1ff;
 };
 
@@ -62,6 +83,12 @@ const status_card_detect = 1 << 0;
 const status_busy = 1 << 8;
 
 const cmd_data = 1 << 8;
+const cmd_read = 1 << 9;
+const cmd_dma = 1 << 10;
+const cmd_table = 1 << 11;
+
+/// The size of a block of the card, which no register changes.
+const block_len = 512;
 
 /// The width of the response a command asks the host to wait for.
 const Kind = enum(u2) { none, short, long, short_busy };
@@ -93,8 +120,29 @@ const acmd41_high_capacity = 1 << 30;
 const status_ready_for_data = 1 << 8;
 const status_state_shift = 9;
 const status_app_cmd = 1 << 5;
+const status_out_of_range = 1 << 31;
 
-const State = enum(u4) { idle = 0, ready = 1, ident = 2, stby = 3, tran = 4 };
+const State = enum(u4) { idle = 0, ready = 1, ident = 2, stby = 3, tran = 4, data = 5, rcv = 6, prg = 7 };
+
+/// A transfer the card has agreed to, which the data phase of the command then carries out.
+const Pending = struct {
+    write: bool,
+    /// Whether the card keeps going until CMD12, as it does for a multiple block read.
+    open: bool,
+    block: u32,
+    /// The bytes of a register the card sends in the data phase, such as the SCR. Zero means the
+    /// transfer is blocks of the image.
+    register: [register_max]u8 = @splat(0),
+    register_len: u8 = 0,
+};
+
+/// The longest register of the card the host reads through the data phase, which is the 64 byte
+/// switch function status and SD status.
+const register_max = 64;
+
+/// The SCR, which the card sends most significant byte first. Version 2.00 of the physical layer
+/// specification, no erase data, no security, and a 1 bit and a 4 bit bus.
+const scr = [8]u8{ 0x02, 0x05, 0, 0, 0, 0, 0, 0 };
 
 const Response = union(enum) {
     /// The card took the command and sends nothing back.
@@ -106,6 +154,10 @@ const Response = union(enum) {
 /// How many 512 byte blocks the card in the slot has. Zero is an empty slot. The count has to be
 /// a multiple of 1024, so the capacity the CSD reports is the capacity the card has.
 blocks: u64 = 0,
+/// What the blocks hold. A block past the end of it is out of range for the card.
+image: []u8 = &.{},
+/// The memory the card moves its data to and from. A transfer with none is an ADMA error.
+memory: ?*GuestMemory = null,
 
 ctrl: u32 = 0,
 clk_div: u32 = 124,
@@ -118,6 +170,9 @@ int_status: u32 = 0,
 int_enable: u32 = 0,
 adma_addr: u32 = 0,
 data_timeout: u32 = 4194304,
+/// What the first ADMA error of a transfer was and where, until a write of 1 to INT_STATUS[7].
+adma_err_state: u2 = adma_error.none,
+adma_err_addr: u32 = 0,
 
 state: State = .idle,
 /// Set by CMD55, and used up by the command that follows.
@@ -130,10 +185,16 @@ held: Held = undefined,
 /// A card says it is not ready for the first ACMD41 that asks and becomes ready on the next.
 powered_up: bool = false,
 wide: bool = false,
+/// The transfer the command that is being answered started on the card.
+pending: ?Pending = null,
+/// A read waits for a block the card never sends, and the timeout that would end it is off.
+/// Nothing but a reset of the board ends that.
+hung: bool = false,
 
 pub fn device(self: *Sdio, base: u64) Bus.Device {
     std.debug.assert(self.blocks % capacity_unit == 0);
     std.debug.assert(self.blocks / capacity_unit <= 1 << c_size_bits);
+    std.debug.assert(self.image.len == 0 or self.image.len / block_len >= self.blocks);
     return .{
         .base = base,
         .len = len,
@@ -145,6 +206,17 @@ pub fn device(self: *Sdio, base: u64) Bus.Device {
 /// Whether the line to the interrupt controller is asserted.
 pub fn interrupt(self: *const Sdio) bool {
     return self.int_status & self.int_enable != 0;
+}
+
+/// An adapter for the run loop's poll path. The loop raises `intid` while the line is asserted.
+pub fn service(self: *Sdio, intid: u32) Service {
+    return .{ .ctx = self, .intid = intid, .poll = Sdio.poll };
+}
+
+fn poll(ctx: *anyopaque, memory: *GuestMemory) Service.Error!bool {
+    _ = memory;
+    const self: *Sdio = @ptrCast(@alignCast(ctx));
+    return self.interrupt();
 }
 
 fn present(self: *const Sdio) bool {
@@ -181,7 +253,7 @@ fn load(self: *const Sdio, slot: u64) u32 {
     return switch (slot) {
         reg.ctrl => self.ctrl,
         reg.status => (if (self.present()) @as(u32, status_card_detect) else 0) |
-            (if (self.waiting) @as(u32, status_busy) else 0),
+            (if (self.waiting or self.hung) @as(u32, status_busy) else 0),
         reg.clk_div => self.clk_div,
         reg.cmd => self.cmd_reg,
         reg.cmd_arg => self.cmd_arg,
@@ -191,7 +263,9 @@ fn load(self: *const Sdio, slot: u64) u32 {
         reg.int_enable => self.int_enable,
         reg.adma_addr => self.adma_addr,
         reg.data_timeout => self.data_timeout,
-        // The programmed data path and the DMA error registers are not modelled yet.
+        reg.adma_err => self.adma_err_state,
+        reg.adma_err_addr => self.adma_err_addr,
+        // The programmed data path has no model.
         else => 0,
     };
 }
@@ -221,7 +295,7 @@ fn write(ctx: *anyopaque, offset: u64, size: Bus.Size, value: u64) void {
         reg.clk_div => self.clk_div = lane.merge(self.clk_div, value) & 0xffff,
         reg.cmd => {
             // A write while a command is in flight is dropped, and the one in flight carries on.
-            if (self.waiting) return;
+            if (self.waiting or self.hung) return;
             self.cmd_reg = lane.merge(self.cmd_reg, value) & 0xfff;
             // The command starts when either of the two lower bytes is written.
             if (lane.shift < 16) self.run();
@@ -229,7 +303,14 @@ fn write(ctx: *anyopaque, offset: u64, size: Bus.Size, value: u64) void {
         reg.cmd_arg => self.cmd_arg = lane.merge(self.cmd_arg, value),
         reg.blk_size => self.blk_size = lane.merge(self.blk_size, value) & 0xfff,
         reg.blk_count => self.blk_count = lane.merge(self.blk_count, value) & 0xffff,
-        reg.int_status => self.int_status &= ~lane.merge(0, value),
+        reg.int_status => {
+            const clear = lane.merge(0, value);
+            self.int_status &= ~clear;
+            if (clear & int.adma_err != 0) {
+                self.adma_err_state = adma_error.none;
+                self.adma_err_addr = 0;
+            }
+        },
         reg.int_enable => self.int_enable = lane.merge(self.int_enable, value) & int.mask,
         reg.adma_addr => self.adma_addr = lane.merge(self.adma_addr, value),
         reg.data_timeout => self.data_timeout = lane.merge(self.data_timeout, value) & 0xff_ffff,
@@ -257,6 +338,9 @@ const Held = struct {
     kind: Kind,
     arg: u32,
     data: bool,
+    read: bool,
+    dma: bool,
+    table: bool,
     app: bool,
 };
 
@@ -268,6 +352,9 @@ fn latch(self: *Sdio) Held {
         .kind = @fromBackingInt(@intCast(@as(u2, @truncate(self.cmd_reg >> 6)))),
         .arg = self.cmd_arg,
         .data = self.cmd_reg & cmd_data != 0,
+        .read = self.cmd_reg & cmd_read != 0,
+        .dma = self.cmd_reg & cmd_dma != 0,
+        .table = self.cmd_reg & cmd_table != 0,
         .app = app,
     };
 }
@@ -276,9 +363,9 @@ fn answer(self: *Sdio, held: Held) void {
     const index = held.index;
     const kind = held.kind;
 
-    // A command with data is not answered until the data path exists.
-    const heard = self.present() and !held.data;
-    const reply: ?Response = if (heard) self.receive(index, held.arg, held.app) else null;
+    self.pending = null;
+    const reply: ?Response = if (self.present()) self.receive(index, held.arg, held.app) else null;
+    const card = self.pending;
 
     if (kind == .none) {
         self.int_status |= int.cmd_done;
@@ -291,17 +378,192 @@ fn answer(self: *Sdio, held: Held) void {
             if (kind == .long) return self.timeout();
             self.resp = .{ word, 0, 0, 0 };
             self.int_status |= int.cmd_done;
+            if (held.data) self.dataPhase(held, card);
         },
         .long => |bits| {
             if (kind != .long) return self.timeout();
             for (&self.resp, 0..) |*word, i| word.* = @truncate(bits >> @intCast(32 * i));
             self.int_status |= int.cmd_done;
+            if (held.data) self.dataPhase(held, card);
         },
     }
 }
 
 fn timeout(self: *Sdio) void {
     self.int_status |= int.cmd_timeout;
+}
+
+/// How many blocks the card can reach.
+fn reach(self: *const Sdio) u64 {
+    return @min(self.blocks, self.image.len / block_len);
+}
+
+fn blockAt(self: *Sdio, block: u64) *[block_len]u8 {
+    return self.image[block * block_len ..][0..block_len];
+}
+
+/// The most descriptors one transfer walks. The driver builds at most 128, and a table of zero
+/// length descriptors with no end flag would otherwise never finish.
+const max_descriptors = 4096;
+const desc_len_mask = 0xffff;
+const desc_end: u32 = 1 << 31;
+
+/// The bytes of memory a transfer moves, in order. A direct transfer is one run. With a table
+/// the runs are the descriptors, and a block of the card can cross from one into the next.
+const Walk = struct {
+    /// The address of the next descriptor, or null for a direct transfer.
+    table: ?u64,
+    addr: u64,
+    left: u64,
+    last: bool,
+    walked: u32 = 0,
+    /// Where the access that stopped the walk was.
+    at: u64 = 0,
+
+    /// Fetch means a descriptor could not be read, transfer means the data could not be reached,
+    /// and short means the descriptors ended before the bytes did.
+    const Stop = error{ Fetch, Transfer, Short };
+
+    fn start(held: Held, addr: u32, size: u32, count: u32) Walk {
+        if (held.table) return .{ .table = addr, .addr = 0, .left = 0, .last = false };
+        return .{ .table = null, .addr = addr, .left = @as(u64, size) * count, .last = true };
+    }
+
+    fn fill(self: *Walk, memory: ?*const GuestMemory) Stop!void {
+        while (self.left == 0) {
+            const table = self.table orelse return error.Short;
+            if (self.last or self.walked == max_descriptors) return error.Short;
+            self.at = table;
+            var word: [8]u8 = undefined;
+            (memory orelse return error.Fetch).read(table, &word) catch return error.Fetch;
+            self.addr = std.mem.readInt(u32, word[0..4], .little);
+            const ctrl = std.mem.readInt(u32, word[4..8], .little);
+            self.left = ctrl & desc_len_mask;
+            self.last = ctrl & desc_end != 0;
+            self.table = table + 8;
+            self.walked += 1;
+        }
+    }
+
+    /// Put bytes into the memory the walk is at, crossing descriptors as it needs to.
+    fn put(self: *Walk, memory: ?*GuestMemory, bytes: []const u8) Stop!void {
+        var done: usize = 0;
+        while (done < bytes.len) {
+            try self.fill(memory);
+            const n: usize = @intCast(@min(self.left, bytes.len - done));
+            self.at = self.addr;
+            (memory orelse return error.Transfer).write(self.addr, bytes[done..][0..n]) catch return error.Transfer;
+            self.addr += n;
+            self.left -= n;
+            done += n;
+        }
+    }
+
+    /// Take bytes from the memory the walk is at.
+    fn get(self: *Walk, memory: ?*GuestMemory, bytes: []u8) Stop!void {
+        var done: usize = 0;
+        while (done < bytes.len) {
+            try self.fill(memory);
+            const n: usize = @intCast(@min(self.left, bytes.len - done));
+            self.at = self.addr;
+            (memory orelse return error.Transfer).read(self.addr, bytes[done..][0..n]) catch return error.Transfer;
+            self.addr += n;
+            self.left -= n;
+            done += n;
+        }
+    }
+};
+
+/// The data phase of a command the card answered. Only the DMA paths have a model.
+fn dataPhase(self: *Sdio, held: Held, card: ?Pending) void {
+    if (!held.dma) return;
+    var walk = Walk.start(held, self.adma_addr, self.blk_size, self.blk_count);
+    if (held.read) {
+        self.readBlocks(card, &walk);
+    } else {
+        self.writeBlocks(card, &walk);
+    }
+}
+
+/// A transfer that failed on the way to memory. The first one is the one ADMA_ERR keeps, and a
+/// failed transfer never reports that it finished.
+fn fault(self: *Sdio, state: u2, at: u64, to_card: bool) void {
+    self.int_status |= int.adma_err;
+    if (to_card) self.int_status |= int.write_err;
+    if (self.adma_err_state != adma_error.none) return;
+    self.adma_err_state = state;
+    self.adma_err_addr = @truncate(at);
+}
+
+/// Report what stopped a walk. A table that ended early raises nothing, and data done stays
+/// clear, so the driver sees a transfer that never finished.
+fn stopped(self: *Sdio, walk: *const Walk, stop: Walk.Stop, to_card: bool) void {
+    switch (stop) {
+        error.Fetch => self.fault(adma_error.fetch, walk.at, to_card),
+        error.Transfer => self.fault(adma_error.transfer, walk.at, to_card),
+        error.Short => {},
+    }
+}
+
+fn readBlocks(self: *Sdio, card: ?Pending, walk: *Walk) void {
+    const count: u32 = self.blk_count;
+    const sent: u64 = if (card) |c| blk: {
+        if (c.write) break :blk 0;
+        break :blk if (c.open) self.reach() - c.block else 1;
+    } else 0;
+
+    if (card) |c| if (c.register_len != 0) return self.readRegister(c, walk);
+    if (count == 0) return;
+    // The card sends blocks of its own length, and a host that reads another length takes the
+    // end of a block for the start of the check value.
+    if (sent != 0 and self.blk_size != block_len) {
+        self.int_status |= int.data_crc | int.data_done;
+        return;
+    }
+    var landed: u32 = 0;
+    while (landed < count and landed < sent) : (landed += 1) {
+        walk.put(self.memory, self.blockAt(card.?.block + landed)) catch |e| {
+            return self.stopped(walk, e, false);
+        };
+    }
+    if (landed == count) {
+        self.int_status |= int.data_done;
+    } else if (self.data_timeout == 0) {
+        self.hung = true;
+    } else {
+        // The controller reports the timeout and then the end, once the blocks that did come are
+        // in memory.
+        self.int_status |= int.data_timeout | int.data_done;
+    }
+}
+
+/// A register the card sends in place of a block. The host has to ask for exactly its length, or
+/// it takes the end of it for the start of the check value.
+fn readRegister(self: *Sdio, c: Pending, walk: *Walk) void {
+    if (@as(u32, self.blk_size) * self.blk_count != c.register_len) {
+        self.int_status |= int.data_crc | int.data_done;
+        return;
+    }
+    walk.put(self.memory, c.register[0..c.register_len]) catch |e| return self.stopped(walk, e, false);
+    self.int_status |= int.data_done;
+}
+
+fn writeBlocks(self: *Sdio, card: ?Pending, walk: *Walk) void {
+    const count: u32 = self.blk_count;
+    if (count == 0) return;
+    // A card that is not taking data, or a block of a length it does not take, gives no
+    // acceptance token, which the host reports as a rejected write.
+    const taking = if (card) |c| c.write and self.blk_size == block_len else false;
+    if (!taking) {
+        self.int_status |= int.write_err | int.data_done;
+        return;
+    }
+    var first: [block_len]u8 = undefined;
+    walk.get(self.memory, &first) catch |e| return self.stopped(walk, e, true);
+    @memcpy(self.blockAt(card.?.block), &first);
+    // The card is programming the first block when the second one arrives, and rejects it.
+    self.int_status |= int.data_done;
+    if (count > 1) self.int_status |= int.write_err;
 }
 
 /// The R1 card status the card reports, with the state it was in when the command arrived.
@@ -316,7 +578,7 @@ fn receive(self: *Sdio, index: u6, arg: u32, app: bool) ?Response {
     const rca: u32 = identity.rca;
     const was = self.state;
 
-    if (app and (index == 41 or index == 6)) {
+    if (app and (index == 41 or index == 6 or index == 13 or index == 51)) {
         switch (index) {
             41 => {
                 if (was != .idle) return null;
@@ -336,6 +598,18 @@ fn receive(self: *Sdio, index: u6, arg: u32, app: bool) ?Response {
                     2 => self.wide = true,
                     else => return null,
                 }
+                return .{ .short = status(was, true) };
+            },
+            13 => {
+                if (was != .tran) return null;
+                // The SD status. Every field is zero, so no allocation unit and no speed class.
+                self.pending = .{ .write = false, .open = false, .block = 0, .register_len = 64 };
+                return .{ .short = status(was, true) };
+            },
+            51 => {
+                if (was != .tran) return null;
+                self.pending = .{ .write = false, .open = false, .block = 0, .register_len = 8 };
+                self.pending.?.register[0..8].* = scr;
                 return .{ .short = status(was, true) };
             },
             else => unreachable,
@@ -374,10 +648,39 @@ fn receive(self: *Sdio, index: u6, arg: u32, app: bool) ?Response {
             if (was != .stby or arg >> 16 != rca) return null;
             return .{ .long = self.csd() };
         },
+        6 => {
+            if (was != .tran) return null;
+            // The switch function status. The card offers no function in any group, so a check
+            // and a switch both answer with zeros.
+            self.pending = .{ .write = false, .open = false, .block = 0, .register_len = 64 };
+            return .{ .short = status(was, false) };
+        },
+        12 => {
+            if (was != .data) return null;
+            self.state = .tran;
+            return .{ .short = status(was, false) };
+        },
+        13 => {
+            switch (was) {
+                .stby, .tran, .data, .rcv, .prg => {},
+                .idle, .ready, .ident => return null,
+            }
+            if (arg >> 16 != rca) return null;
+            return .{ .short = status(was, false) };
+        },
+        17, 18, 24 => {
+            if (was != .tran) return null;
+            // A high capacity card takes a block number, not a byte offset.
+            if (arg >= self.reach()) return .{ .short = status(was, false) | status_out_of_range };
+            self.pending = .{ .write = index == 24, .open = index == 18, .block = arg };
+            if (index == 18) self.state = .data;
+            return .{ .short = status(was, false) };
+        },
         55 => {
             const addressed = switch (was) {
                 .stby, .tran => arg >> 16 == rca,
                 .idle, .ready, .ident => true,
+                .data, .rcv, .prg => false,
             };
             if (!addressed) return null;
             self.app_cmd = true;
@@ -466,9 +769,13 @@ const Rig = struct {
     /// One command the way the driver sends it: clear the flags, set the argument, write CMD.
     /// The answer is the interrupt flags it left behind.
     fn send(self: *Rig, index: u32, arg: u32, kind: Kind) u32 {
+        return self.sendWith(index, arg, kind, 0);
+    }
+
+    fn sendWith(self: *Rig, index: u32, arg: u32, kind: Kind, flags: u32) u32 {
         self.put(reg.int_status, int.mask);
         self.put(reg.cmd_arg, arg);
-        self.put(reg.cmd, index | (@as(u32, @backingInt(kind)) << 6));
+        self.put(reg.cmd, index | (@as(u32, @backingInt(kind)) << 6) | flags);
         return self.get(reg.int_status);
     }
 
@@ -730,20 +1037,7 @@ test "a host that expects the wrong answer length sees a timeout" {
     rig.up();
     rig.put(reg.ctrl, ctrl_enable);
     _ = rig.send(0, 0, .none);
-
     try testing.expectEqual(@as(u32, int.cmd_timeout), rig.send(8, 0x1aa, .long));
-}
-
-test "a command that carries data is not answered yet" {
-    var rig: Rig = .{ .sdio = .{ .blocks = 1024 } };
-    rig.up();
-    rig.put(reg.ctrl, ctrl_enable);
-    _ = rig.send(0, 0, .none);
-
-    rig.put(reg.int_status, int.mask);
-    rig.put(reg.cmd_arg, 0x1aa);
-    rig.put(reg.cmd, 8 | (1 << 6) | cmd_data);
-    try testing.expectEqual(@as(u32, int.cmd_timeout), rig.get(reg.int_status));
 }
 
 test "a four byte access in the upper half of a slot reaches the register of that slot" {
@@ -846,4 +1140,579 @@ test "the CRC7 of the frames the specification gives is the one it gives" {
     try testing.expectEqual(@as(u7, 0x4a), crc7(0x40_0000_0000, 40));
     // CMD8 with argument 0x1aa ends in the byte 0x87, so its CRC7 is 0x43.
     try testing.expectEqual(@as(u7, 0x43), crc7(0x48_0000_01aa, 40));
+}
+
+const ram_at = 0x1000_0000;
+const ram_len = 64 * 1024;
+const ram_guard = 0xa5;
+const read_dma = cmd_data | cmd_read | cmd_dma;
+const write_dma = cmd_data | cmd_dma;
+const card_blocks = 1024;
+
+/// A block of the card as the tests fill it. The first word names the block, so a read from the
+/// wrong place cannot match, and the rest changes with the position, so a shifted read cannot.
+fn fill(block: u32, out: *[block_len]u8) void {
+    std.mem.writeInt(u32, out[0..4], 0xb10c_0000 + block, .little);
+    for (out[4..], 4..) |*byte, i| byte.* = @truncate(block *% 31 +% @as(u32, @intCast(i)));
+}
+
+/// A card with an image, guest memory to move it to, and the host's side of the identification
+/// already done, so the card is in the transfer state.
+const Disk = struct {
+    gpa: std.mem.Allocator,
+    rig: Rig,
+    image: []u8,
+    ram: []u8,
+    regions: [1]GuestMemory.Region,
+    memory: GuestMemory,
+
+    fn create(gpa: std.mem.Allocator) !*Disk {
+        const self = try gpa.create(Disk);
+        errdefer gpa.destroy(self);
+        const image = try gpa.alloc(u8, card_blocks * block_len);
+        errdefer gpa.free(image);
+        const ram = try gpa.alloc(u8, ram_len);
+        errdefer gpa.free(ram);
+        for (0..card_blocks) |block| fill(@intCast(block), image[block * block_len ..][0..block_len]);
+        @memset(ram, ram_guard);
+        self.* = .{
+            .gpa = gpa,
+            .rig = .{ .sdio = .{ .blocks = card_blocks, .image = image } },
+            .image = image,
+            .ram = ram,
+            .regions = .{.{ .gpa = ram_at, .len = ram_len, .backing = .{ .shared = ram } }},
+            .memory = undefined,
+        };
+        self.memory = .{ .regions = &self.regions };
+        self.rig.sdio.memory = &self.memory;
+        self.rig.up();
+        const rca = try self.rig.identify();
+        _ = self.rig.send(7, rca << 16, .short_busy);
+        return self;
+    }
+
+    fn destroy(self: *Disk) void {
+        self.gpa.free(self.image);
+        self.gpa.free(self.ram);
+        self.gpa.destroy(self);
+    }
+
+    /// One data command the way the driver sends it: the buffer, the block size and the count,
+    /// then the command.
+    fn go(self: *Disk, index: u32, arg: u32, flags: u32, at: u32, size: u32, count: u32) u32 {
+        self.rig.put(reg.adma_addr, at);
+        self.rig.put(reg.blk_size, size);
+        self.rig.put(reg.blk_count, count);
+        return self.rig.sendWith(index, arg, .short, flags);
+    }
+
+    fn expectRam(self: *const Disk, offset: usize, block: u32) !void {
+        var want: [block_len]u8 = undefined;
+        fill(block, &want);
+        try testing.expectEqualSlices(u8, &want, self.ram[offset..][0..block_len]);
+    }
+
+    fn expectUntouched(self: *const Disk, from: usize, to: usize) !void {
+        for (self.ram[from..to]) |byte| try testing.expectEqual(@as(u8, ram_guard), byte);
+    }
+
+    fn cardState(self: *Disk) u32 {
+        _ = self.rig.send(13, identity.rca << 16, .short);
+        return (self.rig.resp(0) >> status_state_shift) & 0xf;
+    }
+};
+
+test "CMD17 reads the block the argument numbers, not the byte offset it would be" {
+    const disk = try Disk.create(testing.allocator());
+    defer disk.destroy();
+
+    const flags = disk.go(17, 5, read_dma, ram_at + 512, block_len, 1);
+    try testing.expectEqual(@as(u32, int.cmd_done | int.data_done), flags);
+    try disk.expectRam(512, 5);
+    try disk.expectUntouched(0, 512);
+    try disk.expectUntouched(1024, ram_len);
+    // The card answers with its status as it was when the command came.
+    try testing.expectEqual(@as(u32, @backingInt(State.tran)), disk.cardState());
+}
+
+test "CMD18 reads a run of blocks and the card keeps sending until CMD12" {
+    const disk = try Disk.create(testing.allocator());
+    defer disk.destroy();
+
+    const flags = disk.go(18, 10, read_dma, ram_at, block_len, 3);
+    try testing.expectEqual(@as(u32, int.cmd_done | int.data_done), flags);
+    for (0..3) |i| try disk.expectRam(i * block_len, @intCast(10 + i));
+    try disk.expectUntouched(3 * block_len, ram_len);
+    try testing.expectEqual(@as(u32, @backingInt(State.data)), disk.cardState());
+
+    // The stop is answered with the state the card was in, and it returns to transfer.
+    _ = disk.rig.send(12, 0, .short_busy);
+    try testing.expectEqual(@as(u32, int.cmd_done), disk.rig.get(reg.int_status) & int.mask);
+    try testing.expectEqual(@as(u32, @backingInt(State.data)), (disk.rig.resp(0) >> status_state_shift) & 0xf);
+    try testing.expectEqual(@as(u32, @backingInt(State.tran)), disk.cardState());
+}
+
+test "CMD12 is not answered by a card that is not sending" {
+    const disk = try Disk.create(testing.allocator());
+    defer disk.destroy();
+
+    try testing.expectEqual(@as(u32, int.cmd_timeout), disk.rig.send(12, 0, .short_busy));
+}
+
+test "CMD24 writes the block the argument numbers and a read gives it back" {
+    const disk = try Disk.create(testing.allocator());
+    defer disk.destroy();
+    var other: [block_len]u8 = undefined;
+    fill(0x7000, &other);
+    @memcpy(disk.ram[0..block_len], &other);
+
+    const flags = disk.go(24, 7, write_dma, ram_at, block_len, 1);
+    try testing.expectEqual(@as(u32, int.cmd_done | int.data_done), flags);
+    try testing.expectEqualSlices(u8, &other, disk.image[7 * block_len ..][0..block_len]);
+    // The blocks either side keep what the card was filled with.
+    var neighbour: [block_len]u8 = undefined;
+    fill(6, &neighbour);
+    try testing.expectEqualSlices(u8, &neighbour, disk.image[6 * block_len ..][0..block_len]);
+    fill(8, &neighbour);
+    try testing.expectEqualSlices(u8, &neighbour, disk.image[8 * block_len ..][0..block_len]);
+    try testing.expectEqual(@as(u32, @backingInt(State.tran)), disk.cardState());
+
+    _ = disk.go(17, 7, read_dma, ram_at + block_len, block_len, 1);
+    try testing.expectEqualSlices(u8, &other, disk.ram[block_len..][0..block_len]);
+}
+
+test "CMD13 reports the state, and only to the address the card was given" {
+    var rig: Rig = .{ .sdio = .{ .blocks = 1024 } };
+    rig.up();
+    const rca = try rig.identify();
+
+    // In stand-by the card answers its own address and reports stand-by.
+    try testing.expectEqual(@as(u32, int.cmd_done), rig.send(13, rca << 16, .short));
+    try testing.expectEqual(@as(u32, @backingInt(State.stby)), (rig.resp(0) >> status_state_shift) & 0xf);
+    try testing.expectEqual(@as(u32, int.cmd_timeout), rig.send(13, (rca + 1) << 16, .short));
+}
+
+test "a card that is not in the transfer state takes no data command" {
+    var rig: Rig = .{ .sdio = .{ .blocks = 1024 } };
+    rig.up();
+    _ = try rig.identify();
+
+    for ([_]u32{ 17, 18, 24 }) |index| {
+        try testing.expectEqual(@as(u32, int.cmd_timeout), rig.send(index, 0, .short));
+    }
+}
+
+test "a block past the end of the card is out of range and nothing is sent" {
+    const disk = try Disk.create(testing.allocator());
+    defer disk.destroy();
+
+    const flags = disk.go(17, card_blocks, read_dma, ram_at, block_len, 1);
+    // The host waits for a block that does not come, and gives up when the timeout runs out.
+    try testing.expectEqual(@as(u32, int.cmd_done | int.data_timeout | int.data_done), flags);
+    try std.testing.expect(disk.rig.resp(0) & status_out_of_range != 0);
+    try disk.expectUntouched(0, ram_len);
+    try testing.expectEqual(@as(u32, @backingInt(State.tran)), disk.cardState());
+}
+
+test "a read that runs off the end of the card lands what exists and then times out" {
+    const disk = try Disk.create(testing.allocator());
+    defer disk.destroy();
+
+    const flags = disk.go(18, card_blocks - 2, read_dma, ram_at, block_len, 4);
+    try testing.expectEqual(@as(u32, int.cmd_done | int.data_timeout | int.data_done), flags);
+    try disk.expectRam(0, card_blocks - 2);
+    try disk.expectRam(block_len, card_blocks - 1);
+    try disk.expectUntouched(2 * block_len, ram_len);
+}
+
+test "a read that times out with the timeout turned off holds the controller busy" {
+    const disk = try Disk.create(testing.allocator());
+    defer disk.destroy();
+    disk.rig.put(reg.data_timeout, 0);
+
+    const flags = disk.go(17, card_blocks, read_dma, ram_at, block_len, 1);
+    try testing.expectEqual(@as(u32, int.cmd_done), flags);
+    try std.testing.expect(disk.rig.get(reg.status) & status_busy != 0);
+    // A command written while it is busy is dropped.
+    try testing.expectEqual(@as(u32, 0), disk.rig.send(13, identity.rca << 16, .short));
+}
+
+test "a data flag on a command that sends no data ends in a timeout" {
+    const disk = try Disk.create(testing.allocator());
+    defer disk.destroy();
+
+    const flags = disk.go(13, identity.rca << 16, read_dma, ram_at, block_len, 1);
+    try testing.expectEqual(@as(u32, int.cmd_done | int.data_timeout | int.data_done), flags);
+    try disk.expectUntouched(0, ram_len);
+}
+
+test "a host that writes while the card is sending gets a rejected write and nothing moves" {
+    const disk = try Disk.create(testing.allocator());
+    defer disk.destroy();
+    var before: [block_len]u8 = undefined;
+    fill(9, &before);
+
+    const flags = disk.go(17, 9, write_dma, ram_at, block_len, 1);
+    try testing.expectEqual(@as(u32, int.cmd_done | int.write_err | int.data_done), flags);
+    try testing.expectEqualSlices(u8, &before, disk.image[9 * block_len ..][0..block_len]);
+    try disk.expectUntouched(0, ram_len);
+}
+
+test "a second block of a single block write is rejected after the first is kept" {
+    const disk = try Disk.create(testing.allocator());
+    defer disk.destroy();
+    var first: [block_len]u8 = undefined;
+    fill(0x7001, &first);
+    @memcpy(disk.ram[0..block_len], &first);
+
+    const flags = disk.go(24, 2, write_dma, ram_at, block_len, 2);
+    try testing.expectEqual(@as(u32, int.cmd_done | int.write_err | int.data_done), flags);
+    try testing.expectEqualSlices(u8, &first, disk.image[2 * block_len ..][0..block_len]);
+}
+
+test "a block size other than the card's is a failed check value and moves nothing" {
+    const disk = try Disk.create(testing.allocator());
+    defer disk.destroy();
+
+    const flags = disk.go(17, 1, read_dma, ram_at, 256, 1);
+    try testing.expectEqual(@as(u32, int.cmd_done | int.data_crc | int.data_done), flags);
+    try disk.expectUntouched(0, ram_len);
+}
+
+const table_off = 0xf000;
+
+/// The bytes a run of blocks has on the card, one after the other.
+fn stream(first: u32, blocks: u32, out: []u8) void {
+    for (0..blocks) |i| fill(first + @as(u32, @intCast(i)), out[i * block_len ..][0..block_len]);
+}
+
+/// A descriptor in the guest memory of the test, at an offset from the start of it.
+fn descriptor(disk: *Disk, at: usize, addr: u32, bytes: u32, last: bool) void {
+    std.mem.writeInt(u32, disk.ram[at..][0..4], addr, .little);
+    std.mem.writeInt(u32, disk.ram[at + 4 ..][0..4], bytes | if (last) desc_end else 0, .little);
+}
+
+/// A table at `table_off`. Each run is an offset into the memory and a length, and the last one
+/// carries the end flag.
+fn lay(disk: *Disk, runs: []const [2]u32) void {
+    for (runs, 0..) |piece, i| descriptor(disk, table_off + 8 * i, ram_at + piece[0], piece[1], i == runs.len - 1);
+}
+
+fn goTable(disk: *Disk, index: u32, arg: u32, flags: u32, count: u32) u32 {
+    return disk.go(index, arg, flags | cmd_table, ram_at + table_off, block_len, count);
+}
+
+test "one descriptor over the whole transfer lands what direct mode lands" {
+    const disk = try Disk.create(testing.allocator());
+    defer disk.destroy();
+    var want: [3 * block_len]u8 = undefined;
+    stream(10, 3, &want);
+
+    const direct = disk.go(18, 10, read_dma, ram_at, block_len, 3);
+    _ = disk.rig.send(12, 0, .short_busy);
+    lay(disk, &.{.{ 0x4000, 3 * block_len }});
+    const through = goTable(disk, 18, 10, read_dma, 3);
+    _ = disk.rig.send(12, 0, .short_busy);
+
+    try testing.expectEqual(@as(u32, int.cmd_done | int.data_done), direct);
+    try testing.expectEqual(direct, through);
+    try testing.expectEqualSlices(u8, &want, disk.ram[0..want.len]);
+    try testing.expectEqualSlices(u8, &want, disk.ram[0x4000..][0..want.len]);
+    try testing.expectEqual(@as(u32, adma_error.none), disk.rig.get(reg.adma_err));
+
+    // A write of one block, and of two where the card rejects the second, end the same way.
+    var pattern: [block_len]u8 = undefined;
+    fill(0x7000, &pattern);
+    @memcpy(disk.ram[0x2000..][0..block_len], &pattern);
+    const one_direct = disk.go(24, 20, write_dma, ram_at + 0x2000, block_len, 1);
+    lay(disk, &.{.{ 0x2000, block_len }});
+    const one_table = goTable(disk, 24, 21, write_dma, 1);
+    try testing.expectEqual(@as(u32, int.cmd_done | int.data_done), one_direct);
+    try testing.expectEqual(one_direct, one_table);
+    try testing.expectEqualSlices(u8, &pattern, disk.image[20 * block_len ..][0..block_len]);
+    try testing.expectEqualSlices(u8, &pattern, disk.image[21 * block_len ..][0..block_len]);
+
+    const two_direct = disk.go(24, 22, write_dma, ram_at + 0x2000, block_len, 2);
+    lay(disk, &.{.{ 0x2000, 2 * block_len }});
+    const two_table = goTable(disk, 24, 23, write_dma, 2);
+    try testing.expectEqual(@as(u32, int.cmd_done | int.write_err | int.data_done), two_direct);
+    try testing.expectEqual(two_direct, two_table);
+    try testing.expectEqualSlices(u8, &pattern, disk.image[22 * block_len ..][0..block_len]);
+    try testing.expectEqualSlices(u8, &pattern, disk.image[23 * block_len ..][0..block_len]);
+}
+
+test "two descriptors that each hold whole blocks place the blocks in both buffers" {
+    const disk = try Disk.create(testing.allocator());
+    defer disk.destroy();
+    var want: [3 * block_len]u8 = undefined;
+    stream(40, 3, &want);
+
+    lay(disk, &.{ .{ 0, 2 * block_len }, .{ 0x8000, block_len } });
+    const flags = goTable(disk, 18, 40, read_dma, 3);
+
+    try testing.expectEqual(@as(u32, int.cmd_done | int.data_done), flags);
+    try testing.expectEqualSlices(u8, want[0 .. 2 * block_len], disk.ram[0 .. 2 * block_len]);
+    try testing.expectEqualSlices(u8, want[2 * block_len ..], disk.ram[0x8000..][0..block_len]);
+    try disk.expectUntouched(2 * block_len, 0x8000);
+    try disk.expectUntouched(0x8000 + block_len, table_off);
+}
+
+test "a block that straddles two descriptors is split between the buffers" {
+    const disk = try Disk.create(testing.allocator());
+    defer disk.destroy();
+    var want: [3 * block_len]u8 = undefined;
+    stream(50, 3, &want);
+
+    // 700 is a multiple of four and not of 512, so block 51 starts in the first buffer and ends
+    // in the second.
+    const first = 700;
+    lay(disk, &.{ .{ 0x100, first }, .{ 0x8000, want.len - first } });
+    const flags = goTable(disk, 18, 50, read_dma, 3);
+
+    try testing.expectEqual(@as(u32, int.cmd_done | int.data_done), flags);
+    try testing.expectEqualSlices(u8, want[0..first], disk.ram[0x100..][0..first]);
+    try testing.expectEqualSlices(u8, want[first..], disk.ram[0x8000..][0 .. want.len - first]);
+    // The bytes either side of the split.
+    try testing.expectEqual(want[first - 1], disk.ram[0x100 + first - 1]);
+    try testing.expectEqual(want[first], disk.ram[0x8000]);
+    try disk.expectUntouched(0, 0x100);
+    try disk.expectUntouched(0x100 + first, 0x8000);
+    try disk.expectUntouched(0x8000 + want.len - first, table_off);
+}
+
+test "a block of a write that straddles two descriptors is joined from both buffers" {
+    const disk = try Disk.create(testing.allocator());
+    defer disk.destroy();
+    var pattern: [block_len]u8 = undefined;
+    fill(0x7002, &pattern);
+    const first = 300;
+    @memcpy(disk.ram[0x200..][0..first], pattern[0..first]);
+    @memcpy(disk.ram[0x9000..][0 .. block_len - first], pattern[first..]);
+
+    lay(disk, &.{ .{ 0x200, first }, .{ 0x9000, block_len - first } });
+    const flags = goTable(disk, 24, 60, write_dma, 1);
+
+    try testing.expectEqual(@as(u32, int.cmd_done | int.data_done), flags);
+    try testing.expectEqualSlices(u8, &pattern, disk.image[60 * block_len ..][0..block_len]);
+    var neighbour: [block_len]u8 = undefined;
+    fill(61, &neighbour);
+    try testing.expectEqualSlices(u8, &neighbour, disk.image[61 * block_len ..][0..block_len]);
+}
+
+test "the end flag stops the walk and a table that ends early gives no data done" {
+    const disk = try Disk.create(testing.allocator());
+    defer disk.destroy();
+    var want: [3 * block_len]u8 = undefined;
+    stream(70, 3, &want);
+
+    // The second descriptor ends the table. A third one that follows it is never read, so the
+    // fourth block has nowhere to go.
+    descriptor(disk, table_off, ram_at, block_len, false);
+    descriptor(disk, table_off + 8, ram_at + 0x1000, 2 * block_len, true);
+    descriptor(disk, table_off + 16, ram_at + 0x2000, block_len, false);
+    const flags = goTable(disk, 18, 70, read_dma, 4);
+
+    try testing.expectEqual(@as(u32, int.cmd_done), flags);
+    try testing.expectEqual(@as(u32, adma_error.none), disk.rig.get(reg.adma_err));
+    try testing.expectEqualSlices(u8, want[0..block_len], disk.ram[0..block_len]);
+    try testing.expectEqualSlices(u8, want[block_len..], disk.ram[0x1000..][0 .. 2 * block_len]);
+    try disk.expectUntouched(0x2000, table_off);
+}
+
+test "a write whose table ends before the block does is not programmed and gives no data done" {
+    const disk = try Disk.create(testing.allocator());
+    defer disk.destroy();
+    var before: [block_len]u8 = undefined;
+    fill(80, &before);
+
+    lay(disk, &.{.{ 0, 256 }});
+    const flags = goTable(disk, 24, 80, write_dma, 1);
+
+    try testing.expectEqual(@as(u32, int.cmd_done), flags);
+    try testing.expectEqualSlices(u8, &before, disk.image[80 * block_len ..][0..block_len]);
+}
+
+test "a descriptor that points at memory no device owns is a transfer error with its address" {
+    const disk = try Disk.create(testing.allocator());
+    defer disk.destroy();
+
+    descriptor(disk, table_off, 0x40, block_len, true);
+    const flags = goTable(disk, 17, 3, read_dma, 1);
+    try testing.expectEqual(@as(u32, int.cmd_done | int.adma_err), flags);
+    try testing.expectEqual(@as(u32, adma_error.transfer), disk.rig.get(reg.adma_err));
+    try testing.expectEqual(@as(u32, 0x40), disk.rig.get(reg.adma_err_addr));
+    try disk.expectUntouched(0, table_off);
+
+    // A descriptor after good ones fails once the blocks before it are in memory.
+    disk.rig.put(reg.int_status, int.adma_err);
+    lay(disk, &.{ .{ 0x400, block_len }, .{ ram_len, block_len } });
+    const later = goTable(disk, 18, 4, read_dma, 2);
+    try testing.expectEqual(@as(u32, int.cmd_done | int.adma_err), later);
+    try testing.expectEqual(@as(u32, ram_at + ram_len), disk.rig.get(reg.adma_err_addr));
+    try disk.expectRam(0x400, 4);
+}
+
+test "a write from memory no device owns is rejected by the card and not programmed" {
+    const disk = try Disk.create(testing.allocator());
+    defer disk.destroy();
+    var before: [block_len]u8 = undefined;
+    fill(5, &before);
+
+    descriptor(disk, table_off, 0x40, block_len, true);
+    const flags = goTable(disk, 24, 5, write_dma, 1);
+    try testing.expectEqual(@as(u32, int.cmd_done | int.adma_err | int.write_err), flags);
+    try testing.expectEqual(@as(u32, adma_error.transfer), disk.rig.get(reg.adma_err));
+    try testing.expectEqualSlices(u8, &before, disk.image[5 * block_len ..][0..block_len]);
+}
+
+test "a table at an address no device owns is a fetch error with the descriptor address" {
+    const disk = try Disk.create(testing.allocator());
+    defer disk.destroy();
+
+    const flags = disk.go(17, 1, read_dma | cmd_table, 0x40, block_len, 1);
+    try testing.expectEqual(@as(u32, int.cmd_done | int.adma_err), flags);
+    try testing.expectEqual(@as(u32, adma_error.fetch), disk.rig.get(reg.adma_err));
+    try testing.expectEqual(@as(u32, 0x40), disk.rig.get(reg.adma_err_addr));
+    try disk.expectUntouched(0, ram_len);
+
+    // The second descriptor sits past the end of memory. The first block is already in place.
+    disk.rig.put(reg.int_status, int.adma_err);
+    descriptor(disk, ram_len - 8, ram_at, block_len, false);
+    const later = disk.go(18, 3, read_dma | cmd_table, ram_at + ram_len - 8, block_len, 2);
+    try testing.expectEqual(@as(u32, int.cmd_done | int.adma_err), later);
+    try testing.expectEqual(@as(u32, adma_error.fetch), disk.rig.get(reg.adma_err));
+    try testing.expectEqual(@as(u32, ram_at + ram_len), disk.rig.get(reg.adma_err_addr));
+}
+
+test "ACMD51 sends the SCR with its fields in the places the specification gives them" {
+    const disk = try Disk.create(testing.allocator());
+    defer disk.destroy();
+
+    // Eight bytes split over two descriptors, the way a driver with a buffer on a boundary does.
+    lay(disk, &.{ .{ 0x100, 4 }, .{ 0x9000, 4 } });
+    _ = disk.rig.send(55, identity.rca << 16, .short);
+    const flags = disk.go(51, 0, read_dma | cmd_table, ram_at + table_off, 8, 1);
+
+    try testing.expectEqual(@as(u32, int.cmd_done | int.data_done), flags);
+    var scr_bytes: [8]u8 = undefined;
+    @memcpy(scr_bytes[0..4], disk.ram[0x100..][0..4]);
+    @memcpy(scr_bytes[4..], disk.ram[0x9000..][0..4]);
+    const bits = std.mem.readInt(u64, &scr_bytes, .big);
+    // SCR_STRUCTURE is bits 63:60 and SD_SPEC is 59:56, version 2.00. SD_BUS_WIDTHS is 51:48,
+    // with bit 0 for one data line and bit 2 for four.
+    try testing.expectEqual(@as(u64, 0), bits >> 60);
+    try testing.expectEqual(@as(u64, 2), (bits >> 56) & 0xf);
+    try testing.expectEqual(@as(u64, 0x5), (bits >> 48) & 0xf);
+    try testing.expectEqual(@as(u64, 0), bits & 0xffff_ffff_ffff);
+}
+
+test "ACMD51 asked for any length but eight bytes is a failed check value" {
+    const disk = try Disk.create(testing.allocator());
+    defer disk.destroy();
+
+    _ = disk.rig.send(55, identity.rca << 16, .short);
+    const flags = disk.go(51, 0, read_dma, ram_at, block_len, 1);
+    try testing.expectEqual(@as(u32, int.cmd_done | int.data_crc | int.data_done), flags);
+    try disk.expectUntouched(0, ram_len);
+}
+
+test "ACMD51 is not answered by a card that is not in the transfer state" {
+    var rig: Rig = .{ .sdio = .{ .blocks = 1024 } };
+    rig.up();
+    const rca = try rig.identify();
+
+    _ = rig.send(55, rca << 16, .short);
+    try testing.expectEqual(@as(u32, int.cmd_timeout), rig.send(51, 0, .short));
+}
+
+test "CMD6 and ACMD13 send sixty four bytes that offer nothing" {
+    const disk = try Disk.create(testing.allocator());
+    defer disk.destroy();
+
+    // The status of the switch function, a check of mode zero with every group left alone.
+    lay(disk, &.{.{ 0x400, 64 }});
+    var flags = disk.go(6, 0x00ff_fff0, read_dma | cmd_table, ram_at + table_off, 64, 1);
+    try testing.expectEqual(@as(u32, int.cmd_done | int.data_done), flags);
+    for (disk.ram[0x400..][0..64]) |byte| try testing.expectEqual(@as(u8, 0), byte);
+    try disk.expectUntouched(0x440, table_off);
+    try testing.expectEqual(@as(u32, @backingInt(State.tran)), (disk.rig.resp(0) >> status_state_shift) & 0xf);
+
+    lay(disk, &.{.{ 0x800, 64 }});
+    _ = disk.rig.send(55, identity.rca << 16, .short);
+    flags = disk.go(13, 0, read_dma | cmd_table, ram_at + table_off, 64, 1);
+    try testing.expectEqual(@as(u32, int.cmd_done | int.data_done), flags);
+    for (disk.ram[0x800..][0..64]) |byte| try testing.expectEqual(@as(u8, 0), byte);
+    try disk.expectUntouched(0x840, table_off);
+}
+
+test "a buffer outside memory is an ADMA error with the address, and data done stays clear" {
+    const disk = try Disk.create(testing.allocator());
+    defer disk.destroy();
+
+    // The first block fits at the end of memory and the second does not.
+    const edge = ram_at + ram_len - block_len;
+    const flags = disk.go(18, 3, read_dma, edge, block_len, 2);
+    try testing.expectEqual(@as(u32, int.cmd_done | int.adma_err), flags);
+    try testing.expectEqual(@as(u32, adma_error.transfer), disk.rig.get(reg.adma_err));
+    try testing.expectEqual(@as(u32, edge + block_len), disk.rig.get(reg.adma_err_addr));
+    try disk.expectRam(ram_len - block_len, 3);
+
+    // The first error stays until it is cleared, and clearing the bit clears both registers. The
+    // second transfer is started by hand, because `go` clears the flags the way the driver does.
+    disk.rig.put(reg.cmd_arg, 0);
+    disk.rig.put(reg.cmd, 12 | (3 << 6));
+    disk.rig.put(reg.adma_addr, 0x40);
+    disk.rig.put(reg.blk_count, 1);
+    disk.rig.put(reg.cmd_arg, 3);
+    disk.rig.put(reg.cmd, 17 | (1 << 6) | read_dma);
+    try testing.expectEqual(@as(u32, edge + block_len), disk.rig.get(reg.adma_err_addr));
+    disk.rig.put(reg.int_status, int.adma_err);
+    try testing.expectEqual(@as(u32, adma_error.none), disk.rig.get(reg.adma_err));
+    try testing.expectEqual(@as(u32, 0), disk.rig.get(reg.adma_err_addr));
+    disk.rig.put(reg.cmd, 17 | (1 << 6) | read_dma);
+    try testing.expectEqual(@as(u32, 0x40), disk.rig.get(reg.adma_err_addr));
+}
+
+test "a write whose buffer is outside memory is rejected by the card and not programmed" {
+    const disk = try Disk.create(testing.allocator());
+    defer disk.destroy();
+    var before: [block_len]u8 = undefined;
+    fill(4, &before);
+
+    const flags = disk.go(24, 4, write_dma, 0x40, block_len, 1);
+    try testing.expectEqual(@as(u32, int.cmd_done | int.adma_err | int.write_err), flags);
+    try testing.expectEqual(@as(u32, adma_error.transfer), disk.rig.get(reg.adma_err));
+    try testing.expectEqualSlices(u8, &before, disk.image[4 * block_len ..][0..block_len]);
+}
+
+test "a transfer with no memory behind the card is an ADMA error" {
+    const disk = try Disk.create(testing.allocator());
+    defer disk.destroy();
+    disk.rig.sdio.memory = null;
+
+    const flags = disk.go(17, 3, read_dma, ram_at, block_len, 1);
+    try testing.expectEqual(@as(u32, int.cmd_done | int.adma_err), flags);
+}
+
+test "a transfer without the DMA bit moves nothing and raises no data flag" {
+    const disk = try Disk.create(testing.allocator());
+    defer disk.destroy();
+
+    const flags = disk.go(17, 3, cmd_data | cmd_read, ram_at, block_len, 1);
+    try testing.expectEqual(@as(u32, int.cmd_done), flags);
+    try disk.expectUntouched(0, ram_len);
+}
+
+test "the service asserts the line once a flag the guest enabled is set" {
+    const disk = try Disk.create(testing.allocator());
+    defer disk.destroy();
+    const line = disk.rig.sdio.service(2);
+
+    try testing.expectEqual(@as(u32, 2), line.intid);
+    try std.testing.expect(!try line.poll(line.ctx, &disk.memory));
+    disk.rig.put(reg.int_enable, int.data_done);
+    _ = disk.go(17, 1, read_dma, ram_at, block_len, 1);
+    try std.testing.expect(try line.poll(line.ctx, &disk.memory));
+    disk.rig.put(reg.int_status, int.data_done);
+    try std.testing.expect(!try line.poll(line.ctx, &disk.memory));
 }
