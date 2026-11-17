@@ -395,7 +395,8 @@ pub fn parse(args: []const [:0]const u8) !Options {
 /// Here rather than in a runner because the rules are the same wherever a guest runs, and a rule
 /// written twice is a rule that will be enforced once.
 pub fn complain(self: Options, out: *std.Io.Writer, cpu_room: u64) !bool {
-    if (self.kernel.len == 0 and self.restore == null and self.firmware == null) {
+    // A named machine brings its own program in a flash, so it has no kernel to ask for.
+    if (self.kernel.len == 0 and self.restore == null and self.firmware == null and self.machine.name.len == 0) {
         try out.writeAll("a kernel is required\n\n");
         try out.writeAll(usage);
         return true;
@@ -598,4 +599,15 @@ test "a device that is not on the bridge does not ask for one" {
 
 test "the board's whole device list fits" {
     try std.testing.expect(riscv64.platform.devices(.delta_v1_ulx3s).len <= max_devices);
+}
+
+test "a named machine needs no kernel and a hypervisor guest still does" {
+    var room: [64]u8 = undefined;
+    var discard: std.Io.Writer.Discarding = .init(&room);
+    const said = &discard.writer;
+    const board = try parse(&.{ "--machine", "river" });
+    try std.testing.expect(!try board.complain(said, 1));
+
+    const bare = try parse(&.{});
+    try std.testing.expect(try bare.complain(said, 1));
 }

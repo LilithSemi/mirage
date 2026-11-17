@@ -308,6 +308,33 @@ pub fn build(b: *std.Build) void {
                 },
             }),
         });
+        // The River machine, with the always-on program and the gate that needs a flash image. The
+        // gate skips with no `-Dflash=`, and the image stays outside the repository.
+        const flash_path = b.option([]const u8, "flash", "A flash image for the River firmware gate") orelse "";
+        const river_options = b.addOptions();
+        river_options.addOption([]const u8, "flash", flash_path);
+        const river_tests = b.addTest(.{
+            .name = "river",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/river.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "mirage-core", .module = core },
+                    .{ .name = "mirage-device", .module = device },
+                    .{ .name = "mirage-riscv64", .module = riscv64 },
+                    .{ .name = "mirage-river", .module = river.? },
+                    .{ .name = "mirage-memory", .module = memory },
+                    .{ .name = "river-options", .module = river_options.createModule() },
+                },
+            }),
+        });
+        const run_river_tests = b.addRunArtifact(river_tests);
+        run_river_tests.skip_foreign_checks = true;
+        test_step.dependOn(&run_river_tests.step);
+        b.step("test-river", "Run a River machine, and Weir's first stage when -Dflash= names an image")
+            .dependOn(&run_river_tests.step);
+
         const run_option_tests = b.addRunArtifact(option_tests);
         // Built for whichever target was asked for, so let Zig decide whether this machine can run
         // the binary. The analysis happened either way.

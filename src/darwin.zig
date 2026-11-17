@@ -19,6 +19,7 @@ const sessionmod = @import("mirage-session");
 const fsmod = @import("mirage-fs");
 const jit = @import("mirage-jit");
 const Options = @import("Options.zig");
+const river_machine = @import("river.zig");
 const GuestMemory = @import("mirage-memory").GuestMemory;
 const attest = @import("mirage-attest");
 const Manifest = attest.Manifest;
@@ -241,6 +242,8 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []cons
         try say.writeAll(usage);
         return;
     };
+    // A named machine runs on this program alone, so no hypervisor is opened for it.
+    if (options.machine.name.len > 0) return river_machine.run(gpa, io, out, say, options);
     if (try options.complain(say, arm64.fdt.cpusThatFit(ram_base))) return;
     if (options.restore != null or options.save != null) {
         try say.writeAll("moving a guest is not written for this hypervisor yet\n");
