@@ -56,8 +56,87 @@ clock: river.Clock,
 regions: [1]GuestMemory.Region,
 memory: GuestMemory,
 services: [1]device.Service,
+phases: Phases,
 
 const max_devices = 8;
+
+/// What the firmware had run by the time it reached each phase of its boot. The counter that
+/// drives the guest's clock is the one that answers here, so a phase costs what it costs in
+/// instructions and in the guest's own seconds.
+///
+/// The lines come from the firmware, and the port already offers every byte the guest says, so
+/// nothing in a device has to know about any of this.
+pub const Phases = struct {
+    const Mark = struct { name: []const u8, line: []const u8 };
+
+    const marks = [_]Mark{
+        .{ .name = "first stage", .line = "[fsbl] Weir FSBL" },
+        .{ .name = "memory up", .line = "[fsbl] ddr: memtest" },
+        .{ .name = "image copied", .line = "[fsbl] jumping to main firmware" },
+        .{ .name = "firmware", .line = "[weir] boot hart 0" },
+        .{ .name = "tables built", .line = "[acpi] checksums" },
+        .{ .name = "sbi up", .line = "[sbi] self-test" },
+    };
+
+    /// Enough to hold the longest line, taken from the table so the two cannot drift apart.
+    const window_len = longest: {
+        var most: usize = 0;
+        for (marks) |mark| most = @max(most, mark.line.len);
+        break :longest most;
+    };
+
+    pub const Count = struct { instructions: u64, cycles: u64 };
+
+    hart: *const river.Hart,
+    at: [marks.len]?Count = @splat(null),
+    /// The last bytes the guest said, compared whole each time. A position carried along is easy
+    /// to get wrong where a line can begin again inside itself.
+    window: [window_len]u8 = @splat(0),
+    held: usize = 0,
+
+    pub fn echo(self: *Phases) device.Echo {
+        return .{ .ctx = self, .byte = Phases.heard };
+    }
+
+    fn heard(ctx: *anyopaque, said: u8) void {
+        const self: *Phases = @ptrCast(@alignCast(ctx));
+        if (self.held < self.window.len) {
+            self.window[self.held] = said;
+            self.held += 1;
+        } else {
+            std.mem.copyForwards(u8, self.window[0 .. self.window.len - 1], self.window[1..]);
+            self.window[self.window.len - 1] = said;
+        }
+
+        for (marks, 0..) |mark, index| {
+            if (self.at[index] != null or self.held < mark.line.len) continue;
+            if (!std.mem.eql(u8, self.window[self.held - mark.line.len .. self.held], mark.line)) continue;
+            self.at[index] = .{ .instructions = self.hart.instret, .cycles = self.hart.cycles };
+        }
+    }
+
+    /// Whether the guest reached any of them, which is whether there is anything worth printing.
+    pub fn any(self: *const Phases) bool {
+        for (self.at) |one| if (one != null) return true;
+        return false;
+    }
+
+    pub fn report(self: *const Phases, say: *std.Io.Writer) !void {
+        var before: u64 = 0;
+        for (marks, self.at) |mark, stamp| {
+            const one = stamp orelse {
+                try say.print("  {s: <13} not reached\n", .{mark.name});
+                continue;
+            };
+            const seconds = one.cycles / platform.timebase_hz;
+            const millis = (one.cycles % platform.timebase_hz) * 1000 / platform.timebase_hz;
+            try say.print("  {s: <13} {d: >9} instructions, {d: >8} in this phase, {d}.{d:0>3} s of guest time\n", .{
+                mark.name, one.instructions, one.instructions - before, seconds, millis,
+            });
+            before = one.instructions;
+        }
+    }
+};
 
 /// The machine is built in place on the heap, because the clock holds the address of the hart and
 /// the hart holds the address of the bus. Neither may move afterwards.
@@ -141,6 +220,9 @@ pub fn create(gpa: std.mem.Allocator, soc: platform.Soc, flash: Flash, sink: *st
 
     const uart_entry = platform.find(soc, "uart-16550").?;
     self.services = .{self.uart.service(uart_entry.irq)};
+
+    self.phases = .{ .hart = &self.cpu.hart };
+    self.uart.echo = self.phases.echo();
     return self;
 }
 
@@ -303,6 +385,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, say: *std.Io
     };
     _ = reason;
     try out.flush();
+    try byPhase(machine, say);
     if (options.stop_on) |text| {
         if (!watcher.said_it) {
             try say.print("the guest never said {s}\n", .{text});
@@ -318,6 +401,14 @@ fn stopped(machine: *const Machine, say: *std.Io.Writer) !void {
     try say.print("pc={x} mcause={x} mepc={x} mtval={x} instret={d}\n", .{
         hart.pc, hart.mcause, hart.mepc, hart.mtval, hart.instret,
     });
+    try byPhase(machine, say);
+}
+
+/// What each phase of the boot cost, for whoever is holding a budget for it.
+fn byPhase(machine: *const Machine, say: *std.Io.Writer) !void {
+    if (!machine.phases.any()) return;
+    try say.writeAll("the boot by phase:\n");
+    try machine.phases.report(say);
 }
 
 const testing = std.testing;
@@ -532,4 +623,53 @@ test "weir's firmware reaches its self test and then faults at the card reader" 
     try testing.expectError(error.ExitsExhausted, machine.go(gate_instructions, null));
     try testing.expectEqual(@as(u64, 7), machine.cpu.hart.mcause);
     try testing.expectEqual(@as(u64, sdhci_window.base), machine.cpu.hart.mtval);
+
+    // Every phase of the boot was reached, and each one costs more instructions than the last.
+    var before: u64 = 0;
+    for (machine.phases.at) |stamp| {
+        const one = stamp orelse return error.TestUnexpectedResult;
+        try testing.expect(one.instructions > before);
+        before = one.instructions;
+    }
+}
+
+test "a phase is stamped with what the guest had run when it said the line" {
+    var sink: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer sink.deinit();
+    const machine = try Machine.create(testing.allocator, .delta_v1_ulx3s, .{}, &sink.writer);
+    defer machine.destroy();
+
+    // The first two lines of the real boot, in order, with a gap of instructions between them.
+    const first = Phases.marks[0].line;
+    const second = Phases.marks[1].line;
+    const text = first ++ "\n" ++ second ++ "\n";
+
+    var program: [3 + 2 * text.len + 2]u32 = undefined;
+    var used: usize = 0;
+    program[used] = lui(5, @intCast(uart_window.base >> 12));
+    used += 1;
+    for (text) |letter| {
+        program[used] = addi(6, 0, letter);
+        program[used + 1] = sb(6, 5);
+        used += 2;
+    }
+    program[used] = wfi_word;
+    program[used + 1] = jump_back;
+    used += 2;
+    place(machine, platform.ram_base, program[0..used]);
+    machine.cpu.hart.pc = platform.ram_base;
+    machine.uart.watch = second;
+
+    var watcher: Watcher = .{ .heard = &machine.uart.said };
+    _ = try machine.go(1_000_000, watcher.host());
+
+    try testing.expect(machine.phases.any());
+    const one = machine.phases.at[0].?;
+    const two = machine.phases.at[1].?;
+    // Each letter costs the two instructions the program spends on it, so the second line is
+    // stamped later than the first by at least twice the letters between them.
+    try testing.expect(two.instructions >= one.instructions + 2 * (second.len + 1));
+    try testing.expect(two.cycles > one.cycles);
+    // A line the program never printed has no count, rather than a zero that reads like one.
+    for (machine.phases.at[2..]) |later| try testing.expectEqual(@as(?Phases.Count, null), later);
 }
