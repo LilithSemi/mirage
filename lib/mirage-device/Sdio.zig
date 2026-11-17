@@ -127,7 +127,7 @@ const State = enum(u4) { idle = 0, ready = 1, ident = 2, stby = 3, tran = 4, dat
 /// A transfer the card has agreed to, which the data phase of the command then carries out.
 const Pending = struct {
     write: bool,
-    /// Whether the card keeps going until CMD12, as it does for a multiple block read.
+    /// Whether the card keeps going until CMD12, as it does for a multiple block read or write.
     open: bool,
     block: u32,
     /// The bytes of a register the card sends in the data phase, such as the SCR. Zero means the
@@ -558,12 +558,21 @@ fn writeBlocks(self: *Sdio, card: ?Pending, walk: *Walk) void {
         self.int_status |= int.write_err | int.data_done;
         return;
     }
-    var first: [block_len]u8 = undefined;
-    walk.get(self.memory, &first) catch |e| return self.stopped(walk, e, true);
-    @memcpy(self.blockAt(card.?.block), &first);
-    // The card is programming the first block when the second one arrives, and rejects it.
+    const c = card.?;
+    // A single block write takes one block whatever the count says. An open write takes them all.
+    const wanted: u32 = if (c.open) count else 1;
+    var landed: u32 = 0;
+    while (landed < wanted) : (landed += 1) {
+        const at = @as(u64, c.block) + landed;
+        if (at >= self.reach()) {
+            self.int_status |= int.write_err | int.data_done;
+            return;
+        }
+        var one: [block_len]u8 = undefined;
+        walk.get(self.memory, &one) catch |e| return self.stopped(walk, e, true);
+        @memcpy(self.blockAt(at), &one);
+    }
     self.int_status |= int.data_done;
-    if (count > 1) self.int_status |= int.write_err;
 }
 
 /// The R1 card status the card reports, with the state it was in when the command arrived.
@@ -656,7 +665,7 @@ fn receive(self: *Sdio, index: u6, arg: u32, app: bool) ?Response {
             return .{ .short = status(was, false) };
         },
         12 => {
-            if (was != .data) return null;
+            if (was != .data and was != .rcv) return null;
             self.state = .tran;
             return .{ .short = status(was, false) };
         },
@@ -668,12 +677,13 @@ fn receive(self: *Sdio, index: u6, arg: u32, app: bool) ?Response {
             if (arg >> 16 != rca) return null;
             return .{ .short = status(was, false) };
         },
-        17, 18, 24 => {
+        17, 18, 24, 25 => {
             if (was != .tran) return null;
             // A high capacity card takes a block number, not a byte offset.
             if (arg >= self.reach()) return .{ .short = status(was, false) | status_out_of_range };
-            self.pending = .{ .write = index == 24, .open = index == 18, .block = arg };
+            self.pending = .{ .write = index >= 24, .open = index == 18 or index == 25, .block = arg };
             if (index == 18) self.state = .data;
+            if (index == 25) self.state = .rcv;
             return .{ .short = status(was, false) };
         },
         55 => {
@@ -1297,7 +1307,7 @@ test "a card that is not in the transfer state takes no data command" {
     rig.up();
     _ = try rig.identify();
 
-    for ([_]u32{ 17, 18, 24 }) |index| {
+    for ([_]u32{ 17, 18, 24, 25 }) |index| {
         try testing.expectEqual(@as(u32, int.cmd_timeout), rig.send(index, 0, .short));
     }
 }
@@ -1358,18 +1368,6 @@ test "a host that writes while the card is sending gets a rejected write and not
     try disk.expectUntouched(0, ram_len);
 }
 
-test "a second block of a single block write is rejected after the first is kept" {
-    const disk = try Disk.create(testing.allocator());
-    defer disk.destroy();
-    var first: [block_len]u8 = undefined;
-    fill(0x7001, &first);
-    @memcpy(disk.ram[0..block_len], &first);
-
-    const flags = disk.go(24, 2, write_dma, ram_at, block_len, 2);
-    try testing.expectEqual(@as(u32, int.cmd_done | int.write_err | int.data_done), flags);
-    try testing.expectEqualSlices(u8, &first, disk.image[2 * block_len ..][0..block_len]);
-}
-
 test "a block size other than the card's is a failed check value and moves nothing" {
     const disk = try Disk.create(testing.allocator());
     defer disk.destroy();
@@ -1420,7 +1418,7 @@ test "one descriptor over the whole transfer lands what direct mode lands" {
     try testing.expectEqualSlices(u8, &want, disk.ram[0x4000..][0..want.len]);
     try testing.expectEqual(@as(u32, adma_error.none), disk.rig.get(reg.adma_err));
 
-    // A write of one block, and of two where the card rejects the second, end the same way.
+    // A single block write of one block, and of a count of two, end the same way.
     var pattern: [block_len]u8 = undefined;
     fill(0x7000, &pattern);
     @memcpy(disk.ram[0x2000..][0..block_len], &pattern);
@@ -1435,7 +1433,7 @@ test "one descriptor over the whole transfer lands what direct mode lands" {
     const two_direct = disk.go(24, 22, write_dma, ram_at + 0x2000, block_len, 2);
     lay(disk, &.{.{ 0x2000, 2 * block_len }});
     const two_table = goTable(disk, 24, 23, write_dma, 2);
-    try testing.expectEqual(@as(u32, int.cmd_done | int.write_err | int.data_done), two_direct);
+    try testing.expectEqual(@as(u32, int.cmd_done | int.data_done), two_direct);
     try testing.expectEqual(two_direct, two_table);
     try testing.expectEqualSlices(u8, &pattern, disk.image[22 * block_len ..][0..block_len]);
     try testing.expectEqualSlices(u8, &pattern, disk.image[23 * block_len ..][0..block_len]);
@@ -1715,4 +1713,133 @@ test "the service asserts the line once a flag the guest enabled is set" {
     try std.testing.expect(try line.poll(line.ctx, &disk.memory));
     disk.rig.put(reg.int_status, int.data_done);
     try std.testing.expect(!try line.poll(line.ctx, &disk.memory));
+}
+
+/// Put a run of blocks into the guest memory of the test at an offset, to be the source of a write.
+fn source(disk: *Disk, at: usize, first: u32, blocks: u32) void {
+    stream(first, blocks, disk.ram[at..][0 .. blocks * block_len]);
+}
+
+fn expectCard(disk: *const Disk, block: u32, as: u32) !void {
+    var want: [block_len]u8 = undefined;
+    fill(as, &want);
+    try testing.expectEqualSlices(u8, &want, disk.image[block * block_len ..][0..block_len]);
+}
+
+test "CMD25 writes four consecutive blocks from one buffer" {
+    const disk = try Disk.create(testing.allocator());
+    defer disk.destroy();
+    source(disk, 0, 0x7100, 4);
+
+    const flags = disk.go(25, 30, write_dma, ram_at, block_len, 4);
+    try testing.expectEqual(@as(u32, int.cmd_done | int.data_done), flags);
+    for (0..4) |i| try expectCard(disk, 30 + @as(u32, @intCast(i)), 0x7100 + @as(u32, @intCast(i)));
+    // The blocks either side keep what the card was filled with.
+    try expectCard(disk, 29, 29);
+    try expectCard(disk, 34, 34);
+    // The card stays in the receive state until the stop.
+    try testing.expectEqual(@as(u32, @backingInt(State.rcv)), disk.cardState());
+}
+
+test "CMD25 across two descriptors with the split inside a block" {
+    const disk = try Disk.create(testing.allocator());
+    defer disk.destroy();
+    // 700 is a multiple of four and not of 512, so the second block starts in the first buffer
+    // and ends in the second.
+    const first = 700;
+    const total = 4 * block_len;
+    var want: [total]u8 = undefined;
+    stream(0x7200, 4, &want);
+    @memcpy(disk.ram[0x100..][0..first], want[0..first]);
+    @memcpy(disk.ram[0x8000..][0 .. total - first], want[first..]);
+
+    lay(disk, &.{ .{ 0x100, first }, .{ 0x8000, total - first } });
+    const flags = goTable(disk, 25, 100, write_dma, 4);
+    try testing.expectEqual(@as(u32, int.cmd_done | int.data_done), flags);
+    for (0..4) |i| try expectCard(disk, 100 + @as(u32, @intCast(i)), 0x7200 + @as(u32, @intCast(i)));
+    try expectCard(disk, 99, 99);
+    try expectCard(disk, 104, 104);
+}
+
+test "CMD12 ends an open write and the card returns to the transfer state" {
+    const disk = try Disk.create(testing.allocator());
+    defer disk.destroy();
+    source(disk, 0, 0x7300, 2);
+
+    _ = disk.go(25, 8, write_dma, ram_at, block_len, 2);
+    try testing.expectEqual(@as(u32, @backingInt(State.rcv)), disk.cardState());
+    _ = disk.rig.send(12, 0, .short_busy);
+    try testing.expectEqual(@as(u32, int.cmd_done), disk.rig.get(reg.int_status) & int.mask);
+    // The stop is answered with the state the card was in.
+    try testing.expectEqual(@as(u32, @backingInt(State.rcv)), (disk.rig.resp(0) >> status_state_shift) & 0xf);
+    try testing.expectEqual(@as(u32, @backingInt(State.tran)), disk.cardState());
+    // A second stop has nothing to end.
+    disk.rig.put(reg.int_status, int.mask);
+    try testing.expectEqual(@as(u32, int.cmd_timeout), disk.rig.send(12, 0, .short_busy));
+}
+
+test "a count of four with a table for three blocks stops without data done" {
+    const disk = try Disk.create(testing.allocator());
+    defer disk.destroy();
+    source(disk, 0, 0x7400, 3);
+
+    lay(disk, &.{.{ 0, 3 * block_len }});
+    const flags = goTable(disk, 25, 200, write_dma, 4);
+    try testing.expectEqual(@as(u32, int.cmd_done), flags);
+    try testing.expectEqual(@as(u32, adma_error.none), disk.rig.get(reg.adma_err));
+    for (0..3) |i| try expectCard(disk, 200 + @as(u32, @intCast(i)), 0x7400 + @as(u32, @intCast(i)));
+    try expectCard(disk, 203, 203);
+}
+
+test "CMD25 to a block past the end of the card answers out of range and writes nothing" {
+    const disk = try Disk.create(testing.allocator());
+    defer disk.destroy();
+    source(disk, 0, 0x7500, 2);
+
+    const flags = disk.go(25, card_blocks, write_dma, ram_at, block_len, 2);
+    try testing.expectEqual(@as(u32, int.cmd_done | int.write_err | int.data_done), flags);
+    try std.testing.expect(disk.rig.resp(0) & status_out_of_range != 0);
+    try testing.expectEqual(@as(u32, @backingInt(State.tran)), disk.cardState());
+    for (0..card_blocks) |b| try expectCard(disk, @intCast(b), @intCast(b));
+}
+
+test "a write that runs off the end of the card stops at the last block" {
+    const disk = try Disk.create(testing.allocator());
+    defer disk.destroy();
+    source(disk, 0, 0x7600, 3);
+
+    const flags = disk.go(25, card_blocks - 2, write_dma, ram_at, block_len, 3);
+    try testing.expectEqual(@as(u32, int.cmd_done | int.write_err | int.data_done), flags);
+    try expectCard(disk, card_blocks - 2, 0x7600);
+    try expectCard(disk, card_blocks - 1, 0x7601);
+    try expectCard(disk, card_blocks - 3, card_blocks - 3);
+}
+
+test "CMD24 writes exactly one block for a count above one and reports no error" {
+    const disk = try Disk.create(testing.allocator());
+    defer disk.destroy();
+    source(disk, 0, 0x7700, 3);
+
+    const flags = disk.go(24, 50, write_dma, ram_at, block_len, 3);
+    try testing.expectEqual(@as(u32, int.cmd_done | int.data_done), flags);
+    try expectCard(disk, 50, 0x7700);
+    try expectCard(disk, 51, 51);
+    try expectCard(disk, 52, 52);
+    try testing.expectEqual(@as(u32, @backingInt(State.tran)), disk.cardState());
+}
+
+test "the state a write leaves is one CMD13 reports" {
+    const disk = try Disk.create(testing.allocator());
+    defer disk.destroy();
+    source(disk, 0, 0x7800, 2);
+
+    _ = disk.go(24, 60, write_dma, ram_at, block_len, 1);
+    // The model has no programming latency, so the single block write has settled.
+    try testing.expectEqual(@as(u32, int.cmd_done), disk.rig.send(13, identity.rca << 16, .short) & int.cmd_done);
+    try testing.expectEqual(@as(u32, @backingInt(State.tran)), (disk.rig.resp(0) >> status_state_shift) & 0xf);
+    try std.testing.expect(disk.rig.resp(0) & status_ready_for_data != 0);
+
+    _ = disk.go(25, 62, write_dma, ram_at, block_len, 2);
+    try testing.expectEqual(@as(u32, int.cmd_done), disk.rig.send(13, identity.rca << 16, .short) & int.cmd_done);
+    try testing.expectEqual(@as(u32, @backingInt(State.rcv)), (disk.rig.resp(0) >> status_state_shift) & 0xf);
 }
