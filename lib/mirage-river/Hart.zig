@@ -67,6 +67,28 @@ const delegable = 0xb3ff;
 const satp_bare = 0;
 const satp_sv39 = 8;
 
+const Access = enum { fetch, load, store };
+
+/// The bits of a page table entry, and the fields of an Sv39 address.
+pub const pte = struct {
+    pub const v: u64 = 1 << 0;
+    pub const r: u64 = 1 << 1;
+    pub const w: u64 = 1 << 2;
+    pub const x: u64 = 1 << 3;
+    pub const u: u64 = 1 << 4;
+    pub const g: u64 = 1 << 5;
+    pub const a: u64 = 1 << 6;
+    pub const d: u64 = 1 << 7;
+
+    pub const ppn_shift = 10;
+    pub const ppn_bits = 44;
+    /// Bits 63 to 54 are reserved, and River has no extension that gives them a meaning.
+    pub const reserved_shift = 54;
+    pub const page_shift = 12;
+    pub const index_bits = 9;
+    pub const levels = 3;
+};
+
 /// Bits 63 and 62 of `misa` say the register is sixty four bits wide.
 const misa_mxl = 2 << 62;
 const misa_extensions = letters("acdfimsu");
@@ -353,11 +375,99 @@ fn misaligned(addr: u64, size: Bus.Size) bool {
 /// reserved faults as a load, so it goes through `load`.
 pub fn amoCheck(self: *Hart, addr: u64, size: Bus.Size) Trapped!void {
     if (misaligned(addr, size)) return self.raise(.store_address_misaligned, addr);
+    _ = try self.translate(addr, .store);
+}
+
+fn pageFault(self: *Hart, access: Access, addr: u64) Trapped {
+    return self.raise(switch (access) {
+        .fetch => .instruction_page_fault,
+        .load => .load_page_fault,
+        .store => .store_page_fault,
+    }, addr);
+}
+
+fn accessFault(self: *Hart, access: Access, addr: u64) Trapped {
+    return self.raise(switch (access) {
+        .fetch => .instruction_access_fault,
+        .load => .load_access_fault,
+        .store => .store_access_fault,
+    }, addr);
+}
+
+/// The privilege an access runs at. A fetch uses the hart's own. With `MPRV` set, a load or a
+/// store in machine mode uses the privilege in `MPP`.
+fn effective(self: *const Hart, access: Access) Privilege {
+    if (access != .fetch and self.privilege == .machine and self.mstatus & status.mprv != 0) {
+        const raw: u2 = @truncate((self.mstatus & status.mpp) >> status.mpp_shift);
+        return @fromBackingInt(@intCast(raw));
+    }
+    return self.privilege;
+}
+
+/// Turn a virtual address into a physical one with the Sv39 walk. River sets the accessed and
+/// dirty bits in hardware, so the walk writes an entry back when it changes one.
+fn translate(self: *Hart, addr: u64, access: Access) Trapped!u64 {
+    const level = self.effective(access);
+    if (level == .machine or self.satp >> 60 != satp_sv39) return addr;
+
+    // Bits 63 to 39 must all equal bit 38.
+    const high = @as(i64, @bitCast(addr)) >> 38;
+    if (high != 0 and high != -1) return self.pageFault(access, addr);
+
+    const ppn_mask: u64 = (1 << pte.ppn_bits) - 1;
+    var table: u64 = (self.satp & ppn_mask) << pte.page_shift;
+    var depth: u6 = pte.levels - 1;
+    while (true) : (depth -= 1) {
+        const shift: u6 = @intCast(pte.page_shift + pte.index_bits * @as(u7, depth));
+        const index = (addr >> shift) & ((1 << pte.index_bits) - 1);
+        const entry_addr = table + index * 8;
+        const entry = self.bus.tryRead(entry_addr, .double) orelse return self.accessFault(access, addr);
+
+        if (entry & pte.v == 0) return self.pageFault(access, addr);
+        if (entry & pte.r == 0 and entry & pte.w != 0) return self.pageFault(access, addr);
+        if (entry >> pte.reserved_shift != 0) return self.pageFault(access, addr);
+
+        const ppn = (entry >> pte.ppn_shift) & ppn_mask;
+        if (entry & (pte.r | pte.w | pte.x) == 0) {
+            // A pointer to the next table may not carry the bits only a leaf uses.
+            if (entry & (pte.a | pte.d | pte.u) != 0) return self.pageFault(access, addr);
+            if (depth == 0) return self.pageFault(access, addr);
+            table = ppn << pte.page_shift;
+            continue;
+        }
+
+        const user_page = entry & pte.u != 0;
+        switch (level) {
+            .user => if (!user_page) return self.pageFault(access, addr),
+            .supervisor => if (user_page and (access == .fetch or self.mstatus & status.sum == 0))
+                return self.pageFault(access, addr),
+            .machine => unreachable,
+        }
+        const allowed = switch (access) {
+            .fetch => entry & pte.x != 0,
+            .load => entry & pte.r != 0 or (self.mstatus & status.mxr != 0 and entry & pte.x != 0),
+            .store => entry & pte.w != 0,
+        };
+        if (!allowed) return self.pageFault(access, addr);
+
+        // A superpage must sit on a boundary of its own size.
+        const low_bits: u6 = @intCast(pte.index_bits * @as(u7, depth));
+        if (ppn & ((@as(u64, 1) << low_bits) - 1) != 0) return self.pageFault(access, addr);
+
+        var wanted = entry | pte.a;
+        if (access == .store) wanted |= pte.d;
+        if (wanted != entry and !self.bus.tryWrite(entry_addr, .double, wanted))
+            return self.accessFault(access, addr);
+
+        const offset_mask = (@as(u64, 1) << shift) - 1;
+        return (ppn << pte.page_shift) | (addr & offset_mask);
+    }
 }
 
 pub fn load(self: *Hart, addr: u64, size: Bus.Size, signed: bool) Trapped!u64 {
     if (misaligned(addr, size)) return self.raise(.load_address_misaligned, addr);
-    const raw = self.bus.tryRead(addr, size) orelse return self.raise(.load_access_fault, addr);
+    const phys = try self.translate(addr, .load);
+    const raw = self.bus.tryRead(phys, size) orelse return self.raise(.load_access_fault, addr);
     if (!signed) return raw;
 
     const shift: u6 = @intCast(64 - 8 * @as(u7, @backingInt(size)));
@@ -366,23 +476,27 @@ pub fn load(self: *Hart, addr: u64, size: Bus.Size, signed: bool) Trapped!u64 {
 
 pub fn store(self: *Hart, addr: u64, size: Bus.Size, value: u64) Trapped!void {
     if (misaligned(addr, size)) return self.raise(.store_address_misaligned, addr);
+    const phys = try self.translate(addr, .store);
     if (self.reservation) |held| {
         const end = addr +% @backingInt(size);
         const held_end = held.addr +% @backingInt(held.size);
         if (addr < held_end and held.addr < end) self.reservation = null;
     }
-    if (!self.bus.tryWrite(addr, size, value)) return self.raise(.store_access_fault, addr);
+    if (!self.bus.tryWrite(phys, size, value)) return self.raise(.store_access_fault, addr);
 }
 
 pub fn fetch(self: *Hart) Trapped!Fetched {
     if (self.pc & 1 != 0) return self.raise(.instruction_address_misaligned, self.pc);
 
-    const first = self.bus.tryRead(self.pc, .half) orelse
+    const first_phys = try self.translate(self.pc, .fetch);
+    const first = self.bus.tryRead(first_phys, .half) orelse
         return self.raise(.instruction_access_fault, self.pc);
     var word: u32 = @intCast(first);
     if (decode.length(@truncate(word)) == 4) {
-        const rest = self.bus.tryRead(self.pc + 2, .half) orelse
-            return self.raise(.instruction_access_fault, self.pc + 2);
+        const next = self.pc +% 2;
+        const rest_phys = try self.translate(next, .fetch);
+        const rest = self.bus.tryRead(rest_phys, .half) orelse
+            return self.raise(.instruction_access_fault, next);
         word |= @as(u32, @intCast(rest)) << 16;
     }
 
@@ -845,4 +959,338 @@ test "step takes the interrupt in place of the instruction and a handler runs ne
 
     try testing.expectEqual(@as(Stepped, .ran), hart.step());
     try testing.expectEqual(@as(u64, 2), hart.get(2));
+}
+
+const paged = struct {
+    const root_at = platform.ram_base + 0x1000;
+    const mid_at = platform.ram_base + 0x2000;
+    const leaf_at = platform.ram_base + 0x3000;
+    const page_at = platform.ram_base + 0x4000;
+    /// Its three indexes are 1, 0 and 1, so no level of the walk reads index zero by luck.
+    const va: u64 = (1 << 30) | (1 << pte.page_shift);
+    const word: u32 = 0x0010_0093;
+
+    fn start(rig: *Rig) void {
+        rig.init();
+        rig.bus.write(page_at, .word, word);
+    }
+
+    fn index(addr: u64, depth: u6) u64 {
+        const shift: u6 = @intCast(pte.page_shift + pte.index_bits * @as(u7, depth));
+        return (addr >> shift) & ((1 << pte.index_bits) - 1);
+    }
+
+    fn entry(pa: u64, flags: u64) u64 {
+        return (pa >> pte.page_shift) << pte.ppn_shift | flags;
+    }
+
+    fn put(rig: *Rig, table: u64, slot: u64, value: u64) void {
+        rig.bus.write(table + slot * 8, .double, value);
+    }
+
+    /// Map one 4 KiB page and give back the address of its leaf entry.
+    fn map(rig: *Rig, addr: u64, pa: u64, flags: u64) u64 {
+        put(rig, root_at, index(addr, 2), entry(mid_at, pte.v));
+        put(rig, mid_at, index(addr, 1), entry(leaf_at, pte.v));
+        put(rig, leaf_at, index(addr, 0), entry(pa, flags));
+        return leaf_at + index(addr, 0) * 8;
+    }
+
+    fn on(rig: *Rig, privilege: Privilege) void {
+        rig.hart.satp = @as(u64, satp_sv39) << 60 | root_at >> pte.page_shift;
+        rig.hart.privilege = privilege;
+    }
+
+    fn touch(hart: *Hart, access: Access, addr: u64) Trapped!void {
+        switch (access) {
+            .fetch => {
+                hart.pc = addr;
+                _ = try hart.fetch();
+            },
+            .load => _ = try hart.load(addr, .byte, false),
+            .store => try hart.store(addr, .byte, 0),
+        }
+    }
+
+    fn cause(access: Access) csr.Cause {
+        return switch (access) {
+            .fetch => .instruction_page_fault,
+            .load => .load_page_fault,
+            .store => .store_page_fault,
+        };
+    }
+
+    fn expectPageFault(hart: *Hart, access: Access, addr: u64) !void {
+        try testing.expectError(error.Trapped, touch(hart, access, addr));
+        try testing.expectEqual(cause(access), hart.fault.cause);
+        try testing.expectEqual(addr, hart.fault.tval);
+    }
+};
+
+test "a 4 KiB mapping translates a load and a store" {
+    var rig: Rig = .{};
+    paged.start(&rig);
+    const hart = &rig.hart;
+    _ = paged.map(&rig, paged.va, paged.page_at, pte.v | pte.r | pte.w | pte.a | pte.d);
+    paged.on(&rig, .supervisor);
+
+    rig.bus.write(paged.page_at + 0x10, .double, 0x1122_3344_5566_7788);
+    try testing.expectEqual(@as(u64, 0x1122_3344_5566_7788), try hart.load(paged.va + 0x10, .double, false));
+
+    try hart.store(paged.va + 0x18, .word, 0xcafe_f00d);
+    try testing.expectEqual(@as(u64, 0xcafe_f00d), rig.bus.read(paged.page_at + 0x18, .word));
+    // The virtual address is not a physical one, so nothing landed there.
+    try testing.expectEqual(@as(?u64, null), rig.bus.tryRead(paged.va + 0x18, .word));
+}
+
+test "a 2 MiB and a 1 GiB superpage translate and an unaligned one faults" {
+    var rig: Rig = .{};
+    paged.start(&rig);
+    const hart = &rig.hart;
+    const base = platform.ram_base;
+    const flags = pte.v | pte.r | pte.w | pte.a | pte.d;
+    const offset = 0x8000;
+    rig.bus.write(base + offset, .double, 0x0123_4567_89ab_cdef);
+    paged.on(&rig, .supervisor);
+
+    // A 2 MiB leaf sits at level one. RAM starts on a 2 MiB boundary, so the leaf may point at it.
+    const mega = paged.va;
+    paged.put(&rig, paged.root_at, paged.index(mega, 2), paged.entry(paged.mid_at, pte.v));
+    paged.put(&rig, paged.mid_at, paged.index(mega, 1), paged.entry(base, flags));
+    try testing.expectEqual(@as(u64, 0x0123_4567_89ab_cdef), try hart.load((mega & ~@as(u64, 0x1f_ffff)) + offset, .double, false));
+
+    // A leaf whose level zero page number is not zero is not a 2 MiB page.
+    paged.put(&rig, paged.mid_at, paged.index(mega, 1), paged.entry(base + 0x1000, flags));
+    try paged.expectPageFault(hart, .load, mega);
+
+    // A 1 GiB leaf sits at level two. RAM starts on a 1 GiB boundary as well.
+    const giga: u64 = 1 << 30;
+    paged.put(&rig, paged.root_at, paged.index(giga, 2), paged.entry(base, flags));
+    try testing.expectEqual(@as(u64, 0x0123_4567_89ab_cdef), try hart.load(giga + offset, .double, false));
+
+    // Its level one page number is not zero here.
+    paged.put(&rig, paged.root_at, paged.index(giga, 2), paged.entry(base + (2 << 20), flags));
+    try paged.expectPageFault(hart, .load, giga + offset);
+}
+
+test "an invalid entry, a reserved encoding and a walk without a leaf fault by the kind of access" {
+    inline for (.{ Access.fetch, Access.load, Access.store }) |access| {
+        var rig: Rig = .{};
+        paged.start(&rig);
+        const hart = &rig.hart;
+        paged.on(&rig, .supervisor);
+
+        // V clear.
+        _ = paged.map(&rig, paged.va, paged.page_at, pte.r | pte.w | pte.x | pte.a | pte.d);
+        try paged.expectPageFault(hart, access, paged.va);
+
+        // W without R is reserved.
+        _ = paged.map(&rig, paged.va, paged.page_at, pte.v | pte.w | pte.a | pte.d);
+        try paged.expectPageFault(hart, access, paged.va);
+
+        // A level zero entry that is a pointer has no level left to go to.
+        _ = paged.map(&rig, paged.va, paged.page_at, pte.v);
+        try paged.expectPageFault(hart, access, paged.va);
+
+        // A reserved high bit.
+        _ = paged.map(&rig, paged.va, paged.page_at, pte.v | pte.r | pte.w | pte.x | pte.a | pte.d | (1 << pte.reserved_shift));
+        try paged.expectPageFault(hart, access, paged.va);
+    }
+}
+
+test "a table entry the bus does not own is an access fault carrying the virtual address" {
+    var rig: Rig = .{};
+    paged.start(&rig);
+    const hart = &rig.hart;
+    paged.on(&rig, .supervisor);
+    // One page below RAM, where no device answers.
+    hart.satp = @as(u64, satp_sv39) << 60 | (platform.ram_base - 0x1000) >> pte.page_shift;
+
+    try testing.expectError(error.Trapped, hart.load(paged.va, .byte, false));
+    try testing.expectEqual(csr.Cause.load_access_fault, hart.fault.cause);
+    try testing.expectEqual(paged.va, hart.fault.tval);
+}
+
+test "a user page is closed to supervisor mode until SUM and a supervisor page is closed to user mode" {
+    var rig: Rig = .{};
+    paged.start(&rig);
+    const hart = &rig.hart;
+    const rw = pte.v | pte.r | pte.w | pte.x | pte.a | pte.d;
+
+    _ = paged.map(&rig, paged.va, paged.page_at, rw | pte.u);
+    paged.on(&rig, .supervisor);
+    try paged.expectPageFault(hart, .load, paged.va);
+    try paged.expectPageFault(hart, .store, paged.va);
+    hart.mstatus |= status.sum;
+    try paged.touch(hart, .load, paged.va);
+    try paged.touch(hart, .store, paged.va);
+    // SUM never lets supervisor mode run code from a user page.
+    try paged.expectPageFault(hart, .fetch, paged.va);
+
+    paged.on(&rig, .user);
+    try paged.touch(hart, .load, paged.va);
+    try paged.touch(hart, .fetch, paged.va);
+
+    _ = paged.map(&rig, paged.va, paged.page_at, rw);
+    try paged.expectPageFault(hart, .load, paged.va);
+    try paged.expectPageFault(hart, .store, paged.va);
+    try paged.expectPageFault(hart, .fetch, paged.va);
+    paged.on(&rig, .supervisor);
+    try paged.touch(hart, .load, paged.va);
+}
+
+test "MXR lets a load read an execute only page" {
+    var rig: Rig = .{};
+    paged.start(&rig);
+    const hart = &rig.hart;
+    _ = paged.map(&rig, paged.va, paged.page_at, pte.v | pte.x | pte.a);
+    paged.on(&rig, .supervisor);
+
+    try paged.expectPageFault(hart, .load, paged.va);
+    hart.mstatus |= status.mxr;
+    try testing.expectEqual(@as(u64, paged.word), try hart.load(paged.va, .word, false));
+    // MXR opens no door to a store.
+    try paged.expectPageFault(hart, .store, paged.va);
+}
+
+test "machine mode ignores paging and MPRV makes a load but not a fetch translate" {
+    var rig: Rig = .{};
+    paged.start(&rig);
+    const hart = &rig.hart;
+    const base = platform.ram_base;
+    _ = paged.map(&rig, paged.va, paged.page_at, pte.v | pte.r | pte.x | pte.a);
+    paged.on(&rig, .machine);
+    rig.bus.write(base + 0x40, .word, paged.word);
+    rig.bus.write(paged.page_at + 8, .double, 0x55aa);
+
+    // Nothing maps the physical addresses, so a translated access would fault.
+    _ = try hart.load(base + 0x40, .word, false);
+    try paged.touch(hart, .load, paged.page_at);
+
+    hart.mstatus |= status.mprv | (@as(u64, @backingInt(Privilege.supervisor)) << status.mpp_shift);
+    try testing.expectEqual(@as(u64, 0x55aa), try hart.load(paged.va + 8, .double, false));
+    try paged.expectPageFault(hart, .load, base + 0x40);
+    // A fetch keeps the privilege of the hart, so it reads the physical address.
+    hart.pc = base + 0x40;
+    try testing.expectEqual(paged.word, (try hart.fetch()).word);
+
+    // With MPP at machine mode a load is untranslated again.
+    hart.mstatus &= ~status.mpp;
+    hart.mstatus |= @as(u64, @backingInt(Privilege.machine)) << status.mpp_shift;
+    _ = try hart.load(base + 0x40, .word, false);
+}
+
+test "a walk sets A on any access and D on a store only, and writes the entry back" {
+    var rig: Rig = .{};
+    paged.start(&rig);
+    const hart = &rig.hart;
+    const flags = pte.v | pte.r | pte.w | pte.x;
+    paged.on(&rig, .supervisor);
+
+    const slot = paged.map(&rig, paged.va, paged.page_at, flags);
+    _ = try hart.load(paged.va, .byte, false);
+    try testing.expectEqual(paged.entry(paged.page_at, flags | pte.a), rig.bus.read(slot, .double));
+
+    try hart.store(paged.va, .byte, 1);
+    try testing.expectEqual(paged.entry(paged.page_at, flags | pte.a | pte.d), rig.bus.read(slot, .double));
+
+    // A fetch sets A and leaves D clear.
+    _ = paged.map(&rig, paged.va, paged.page_at, flags);
+    try paged.touch(hart, .fetch, paged.va);
+    try testing.expectEqual(paged.entry(paged.page_at, flags | pte.a), rig.bus.read(slot, .double));
+}
+
+test "an atomic operation checks the page for a store" {
+    var rig: Rig = .{};
+    paged.start(&rig);
+    const hart = &rig.hart;
+    const slot = paged.map(&rig, paged.va, paged.page_at, pte.v | pte.r | pte.a);
+    paged.on(&rig, .supervisor);
+
+    try testing.expectError(error.Trapped, hart.amoCheck(paged.va, .word));
+    try testing.expectEqual(csr.Cause.store_page_fault, hart.fault.cause);
+    try testing.expectEqual(paged.va, hart.fault.tval);
+
+    rig.bus.write(slot, .double, paged.entry(paged.page_at, pte.v | pte.r | pte.w | pte.a));
+    try hart.amoCheck(paged.va, .word);
+    try testing.expectEqual(paged.entry(paged.page_at, pte.v | pte.r | pte.w | pte.a | pte.d), rig.bus.read(slot, .double));
+}
+
+test "an instruction across two pages needs both and the fault names the second" {
+    var rig: Rig = .{};
+    paged.start(&rig);
+    const hart = &rig.hart;
+    const first_page = paged.page_at;
+    const second_page = paged.page_at + 0x1000;
+    const flags = pte.v | pte.x | pte.a;
+    paged.on(&rig, .supervisor);
+
+    // Two virtual pages in a row, and a word that begins two bytes before the end of the first.
+    const second_va = paged.va + 0x1000;
+    _ = paged.map(&rig, paged.va, first_page, flags);
+    const second_slot = paged.map(&rig, second_va, second_page, flags);
+    rig.bus.write(first_page + 0xffe, .half, paged.word & 0xffff);
+    rig.bus.write(second_page, .half, paged.word >> 16);
+
+    hart.pc = second_va - 2;
+    try testing.expectEqual(paged.word, (try hart.fetch()).word);
+
+    rig.bus.write(second_slot, .double, 0);
+    try paged.expectPageFault(hart, .fetch, second_va);
+    // The first page alone carries a compressed instruction, which needs no second page.
+    rig.bus.write(first_page + 0xffe, .half, 0x4085);
+    hart.pc = second_va - 2;
+    try testing.expectEqual(@as(u3, 2), (try hart.fetch()).decoded.len);
+}
+
+test "an address that is not a sign extension of bit 38 faults before any walk" {
+    var rig: Rig = .{};
+    paged.start(&rig);
+    const hart = &rig.hart;
+    paged.on(&rig, .supervisor);
+    // A walk from this root would be an access fault, so a page fault proves there was none.
+    hart.satp = @as(u64, satp_sv39) << 60 | (platform.ram_base - 0x1000) >> pte.page_shift;
+
+    const bad = [_]u64{
+        1 << 39,
+        1 << 63,
+        0x0000_0040_0000_0000,
+        0xffff_ff80_0000_0000,
+    };
+    for (bad) |addr| {
+        inline for (.{ Access.fetch, Access.load, Access.store }) |access| {
+            const before = rig.bus.unmapped;
+            try paged.expectPageFault(hart, access, addr);
+            try testing.expectEqual(before, rig.bus.unmapped);
+        }
+    }
+
+    // A true sign extension does walk, so it reaches the walk fault.
+    try testing.expectError(error.Trapped, hart.load(0xffff_ffc0_0000_0000, .byte, false));
+    try testing.expectEqual(csr.Cause.load_access_fault, hart.fault.cause);
+}
+
+test "an address in the upper half translates" {
+    var rig: Rig = .{};
+    paged.start(&rig);
+    const hart = &rig.hart;
+    // Bits 63 to 38 are all set, so the root index is the top half of the table.
+    const high: u64 = 0xffff_ffc0_0000_1000;
+    _ = paged.map(&rig, high, paged.page_at, pte.v | pte.r | pte.a);
+    paged.on(&rig, .supervisor);
+
+    try testing.expectEqual(@as(u64, paged.word), try hart.load(high, .word, false));
+}
+
+test "a pointer entry carrying a bit that only a leaf uses faults" {
+    // The specification reserves A, D and U in an entry that points at another table, so a walk
+    // that meets one stops here. Nobody has asked the hardware whether it agrees.
+    inline for (.{ pte.a, pte.d, pte.u }) |bit| {
+        var rig: Rig = .{};
+        paged.start(&rig);
+        paged.on(&rig, .supervisor);
+        _ = paged.map(&rig, paged.va, paged.page_at, pte.v | pte.r | pte.w | pte.x | pte.a | pte.d);
+        paged.put(&rig, paged.root_at, paged.index(paged.va, 2), paged.entry(paged.mid_at, pte.v | bit));
+        try paged.expectPageFault(&rig.hart, .load, paged.va);
+    }
 }
