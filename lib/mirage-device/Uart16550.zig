@@ -51,6 +51,9 @@ const iir_thri: u8 = 0x02;
 /// `UART_IIR_NO_INT`: the low bit set means nothing is pending.
 const iir_none: u8 = 0x01;
 
+/// `UART_LCR_DLAB`: the first two registers carry the baud rate divisor while this is set.
+const lcr_dlab: u8 = 0x80;
+
 sink: *std.Io.Writer,
 /// Something to watch the guest say, and whether it has said it yet. A caller testing a guest
 /// runs it until it prints a thing it knows rather than until a clock runs out, which is the
@@ -73,6 +76,12 @@ ier: u8 = 0,
 /// Set in the scratch register, read back unchanged. The driver's probe writes a byte here
 /// and reads it to decide the port exists, so a port that forgets it looks absent.
 scratch: u8 = 0,
+/// The line control register. Its top bit swaps the first two registers for the two halves of
+/// the baud rate divisor, so a port that ignored this register would print the divisor a driver
+/// writes as if it were a character. Weir sets 115200 baud and 0xd9 came out of the console.
+lcr: u8 = 0,
+divisor_low: u8 = 0,
+divisor_high: u8 = 0,
 
 pub fn device(self: *Uart16550, port: u64) Bus.Device {
     return .{
@@ -107,14 +116,16 @@ fn read(ctx: *anyopaque, offset: u64, size: Bus.Size) u64 {
     const self: *Uart16550 = @ptrCast(@alignCast(ctx));
     return switch (offset) {
         reg.lsr => lsr_ready,
-        reg.ier => self.ier,
+        reg.thr => if (self.dlab()) self.divisor_low else 0,
+        reg.ier => if (self.dlab()) self.divisor_high else self.ier,
         // The one interrupt this port raises is the transmitter going free. Reading the
         // identification register is how the driver's handler learns what to service and
         // clears it; the transmitter is free again at once, so the next read says so too.
         reg.iir_fcr => if (self.signalling()) iir_thri else iir_none,
+        reg.lcr => self.lcr,
         reg.scr => self.scratch,
         // RBR (offset 0) returns 0: this port carries no input.
-        reg.thr, reg.lcr, reg.mcr, reg.msr => 0,
+        reg.mcr, reg.msr => 0,
         else => 0,
     };
 }
@@ -143,16 +154,23 @@ fn write(ctx: *anyopaque, offset: u64, size: Bus.Size, value: u64) void {
     _ = size;
     const self: *Uart16550 = @ptrCast(@alignCast(ctx));
     switch (offset) {
-        reg.thr => {
+        reg.thr => if (self.dlab()) {
+            self.divisor_low = @truncate(value);
+        } else {
             self.hear(@truncate(value));
             self.sink.writeByte(@truncate(value)) catch {
                 self.dropped += 1;
             };
         },
-        reg.ier => self.ier = @truncate(value),
+        reg.ier => if (self.dlab()) {
+            self.divisor_high = @truncate(value);
+        } else {
+            self.ier = @truncate(value);
+        },
+        reg.lcr => self.lcr = @truncate(value),
         reg.scr => self.scratch = @truncate(value),
-        // IIR/FCR, LCR, MCR, MSR: accepted and ignored.
-        reg.iir_fcr, reg.lcr, reg.mcr, reg.msr => {},
+        // IIR/FCR, MCR, MSR: accepted and ignored.
+        reg.iir_fcr, reg.mcr, reg.msr => {},
         else => {},
     }
 }
@@ -192,4 +210,35 @@ test "the uart service reports the transmit interrupt" {
 
     bus.write(0x3f8 + 1, .byte, ier_thri);
     try std.testing.expect(try s.poll(s.ctx, &mem));
+}
+
+/// Whether the divisor latch is open. The driver sets it, writes both halves of the divisor and
+/// clears it again, and the two registers underneath mean something else in between.
+fn dlab(self: *const Uart16550) bool {
+    return self.lcr & lcr_dlab != 0;
+}
+
+test "the divisor a driver writes goes to the latch and not to the console" {
+    var written: [8]u8 = @splat(0);
+    var writer = std.Io.Writer.fixed(&written);
+    var port: Uart16550 = .{ .sink = &writer };
+    var one = port.device(0);
+
+    // 25 MHz divided by 217 is 115207 baud, which is how Weir asks for 115200 on this board.
+    const divisor = 217;
+    one.vtable.write(one.ctx, reg.lcr, .byte, lcr_dlab);
+    one.vtable.write(one.ctx, reg.thr, .byte, divisor);
+    one.vtable.write(one.ctx, reg.ier, .byte, 0);
+    try testing.expectEqual(@as(u64, divisor), one.vtable.read(one.ctx, reg.thr, .byte));
+    try testing.expectEqual(@as(u64, 0), one.vtable.read(one.ctx, reg.ier, .byte));
+    try testing.expectEqual(@as(usize, 0), writer.end);
+
+    // With the latch closed again the same offsets are the transmitter and the interrupt enable.
+    one.vtable.write(one.ctx, reg.lcr, .byte, 3);
+    one.vtable.write(one.ctx, reg.thr, .byte, 'k');
+    one.vtable.write(one.ctx, reg.ier, .byte, ier_thri);
+    try testing.expectEqualSlices(u8, "k", written[0..writer.end]);
+    try testing.expectEqual(@as(u64, ier_thri), one.vtable.read(one.ctx, reg.ier, .byte));
+    // The line control register reads back what was written, which is how a probe finds the port.
+    try testing.expectEqual(@as(u64, 3), one.vtable.read(one.ctx, reg.lcr, .byte));
 }
