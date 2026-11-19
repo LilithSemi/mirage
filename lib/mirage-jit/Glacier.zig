@@ -553,6 +553,118 @@ test "every launch argument reaches the kernel that was launched with it" {
         try std.testing.expectEqual(@as(u32, 0x1000 + @as(u32, @intCast(which))), fixture.word(which));
     }
 }
+
+test "a kernel that needs the float lanes is refused, and says so" {
+    var fixture: Fixture = .{ .gpa = std.testing.allocator };
+    try fixture.open();
+    defer fixture.close();
+
+    // The convert a rasteriser kernel starts every edge function with: a widening convert of a
+    // signed integer to a float, selector eleven of the float unary group. Nothing lifts the
+    // float lanes yet, so this is what a kernel built around them meets today.
+    const vle32_v1_x1: u32 = 0x0200_e087;
+    const vfwcvt_f_x_v2_v1: u32 = 0x4a15_9157;
+    const vse32_v2_x3: u32 = 0x0201_e127;
+
+    fixture.load(&.{
+        rv.lui(.x1, windowHigh()),
+        rv.addi(.x2, .x0, 1),
+        rv.sw(.x2, .x1, 0),
+        rv.addi(.x3, .x1, 64),
+        vle32_v1_x1,
+        vfwcvt_f_x_v2_v1,
+        vse32_v2_x3,
+        encode.ebreak,
+    });
+    fixture.launch(0);
+    try fixture.settle();
+
+    // Refused rather than run part way, counted, and the warp carries a code of its own. A model
+    // that stepped over the words it does not know would leave the destination register holding
+    // whatever was there before, which is a kernel that writes a picture nobody can explain.
+    try std.testing.expectEqual(@as(u64, 1), fixture.jit.refused);
+    try std.testing.expectEqual(refused_code, fixture.core().read(Core.reg.fault));
+    try std.testing.expect(fixture.core().read(Core.reg.status) & Core.status_fault != 0);
+    try std.testing.expectEqual(@as(u32, 0), fixture.word(16));
+}
+test "a vector load and store carry one word for every lane" {
+    var fixture: Fixture = .{ .gpa = std.testing.allocator };
+    try fixture.open();
+    defer fixture.close();
+
+    // The vector unit is most of what a rasteriser kernel is: of the 770 words of the one Glacier
+    // compiles, 435 are vector. These two are the plainest pair it uses, an unmasked unit stride
+    // load and store of thirty two bit elements, which is how a kernel reads and writes one word
+    // for each of its lanes. Written out rather than encoded by a helper, because the target
+    // library has none for the vector set.
+    const vle32_v1_x1: u32 = 0x0200_e087;
+    const vse32_v1_x3: u32 = 0x0201_e0a7;
+
+    fixture.load(&.{
+        rv.lui(.x1, windowHigh()),
+        rv.addi(.x2, .x0, 11),
+        rv.sw(.x2, .x1, 0),
+        rv.addi(.x2, .x0, 22),
+        rv.sw(.x2, .x1, 4),
+        rv.addi(.x2, .x0, 33),
+        rv.sw(.x2, .x1, 8),
+        rv.addi(.x2, .x0, 44),
+        rv.sw(.x2, .x1, 12),
+        rv.addi(.x3, .x1, 64),
+        vle32_v1_x1,
+        vse32_v1_x3,
+        encode.ebreak,
+    });
+    fixture.launch(0);
+    try fixture.settle();
+
+    // One word for each lane, in order. A model that carries only the first lane writes one of
+    // these and leaves the rest, which is a kernel that fills a quarter of what it was asked to.
+    const lanes = fixture.card.core.?.shape.lanes;
+    const want = [_]u32{ 11, 22, 33, 44 };
+    for (0..lanes) |lane| try std.testing.expectEqual(want[lane], fixture.word(16 + lane));
+}
+test "a kernel divides and takes a remainder the way a rasteriser needs" {
+    var fixture: Fixture = .{ .gpa = std.testing.allocator };
+    try fixture.open();
+    defer fixture.close();
+
+    // The four sums a rasteriser kernel does before it walks anything: the buffer split between
+    // lanes, the steps across a row, and the lane offset, which takes the remainder of a negative
+    // number twice. A divide that answers zero makes a kernel walk nothing and write nothing,
+    // which looks exactly like coverage rejecting every pixel.
+    fixture.load(&.{
+        rv.lui(.x1, windowHigh()),
+        rv.lui(.x2, 8),
+        rv.addi(.x3, .x0, 4),
+        rv.divu(.x4, .x2, .x3),
+        rv.sw(.x4, .x1, 0),
+        rv.addi(.x5, .x0, -5),
+        rv.rem(.x6, .x5, .x3),
+        rv.sw(.x6, .x1, 4),
+        rv.div(.x7, .x5, .x3),
+        rv.sw(.x7, .x1, 8),
+        rv.add(.x8, .x6, .x3),
+        rv.rem(.x9, .x8, .x3),
+        rv.sw(.x9, .x1, 12),
+        rv.addi(.x10, .x0, 136),
+        rv.div(.x11, .x10, .x3),
+        rv.sw(.x11, .x1, 16),
+        encode.ebreak,
+    });
+    fixture.launch(0);
+    try fixture.settle();
+
+    // Thirty two thousand seven hundred and sixty eight bytes between four lanes.
+    try std.testing.expectEqual(@as(u32, 8192), fixture.word(0));
+    // A remainder takes the sign of the number it came from, so this one is negative.
+    try std.testing.expectEqual(@as(u32, 0xffff_ffff), fixture.word(1));
+    try std.testing.expectEqual(@as(u32, 0xffff_ffff), fixture.word(2));
+    // Which is why a kernel adds the divisor and takes the remainder again, to land in range.
+    try std.testing.expectEqual(@as(u32, 3), fixture.word(3));
+    // The steps across a row of a hundred and twenty nine pixels with four lanes.
+    try std.testing.expectEqual(@as(u32, 34), fixture.word(4));
+}
 test "an atomic answers the value that was there before it" {
     var fixture: Fixture = .{ .gpa = std.testing.allocator };
     try fixture.open();
