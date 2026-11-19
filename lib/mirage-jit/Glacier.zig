@@ -523,6 +523,67 @@ test "a kernel rewritten in the aperture is the one that runs" {
     try std.testing.expectEqual(@as(u32, 22), fixture.word(0));
     try std.testing.expectEqual(@as(u64, 2), fixture.jit.compiled);
 }
+
+test "every launch argument reaches the kernel that was launched with it" {
+    var fixture: Fixture = .{ .gpa = std.testing.allocator };
+    try fixture.open();
+    defer fixture.close();
+
+    // A kernel is told where its buffers are and how large they are through these, so an argument
+    // that reads as another argument's value, or as zero, is a kernel working on the wrong memory
+    // with nothing to say it is.
+    const csr = encode.Csr;
+    var words: [encode.Csr.launch_args * 2 + 2]u32 = undefined;
+    words[0] = rv.lui(.x1, windowHigh());
+    for (0..encode.Csr.launch_args) |which| {
+        words[1 + which * 2] = rv.csrrs(.x2, csr.launchArg(which).?, .x0);
+        words[2 + which * 2] = rv.sw(.x2, .x1, @intCast(which * 4));
+    }
+    words[words.len - 1] = encode.ebreak;
+    fixture.load(&words);
+
+    const one = fixture.core();
+    for (0..encode.Csr.launch_args) |which| {
+        one.write(Core.reg.launch_arg0 + which * 4, 0x1000 + @as(u32, @intCast(which)));
+    }
+    fixture.launch(0);
+    try fixture.settle();
+
+    for (0..encode.Csr.launch_args) |which| {
+        try std.testing.expectEqual(@as(u32, 0x1000 + @as(u32, @intCast(which))), fixture.word(which));
+    }
+}
+test "an atomic answers the value that was there before it" {
+    var fixture: Fixture = .{ .gpa = std.testing.allocator };
+    try fixture.open();
+    defer fixture.close();
+
+    // Every warp claims a slot the way a kernel claims one: bump a word the warps share, and keep
+    // what was there before the bump, because that number is the slot. A model that answers zero
+    // to every warp sends them all to the same slot, and one whose bump does not land leaves the
+    // count at zero with no fault to say so.
+    const warps = 8;
+    fixture.load(&.{
+        rv.lui(.x1, windowHigh()),
+        rv.addi(.x2, .x0, 1),
+        rv.amo(.add, .x4, .x1, .x2, false, false),
+        rv.csrrs(.x5, encode.Csr.mhartid, .x0),
+        rv.slli(.x6, .x5, 2),
+        rv.add(.x7, .x1, .x6),
+        rv.sw(.x4, .x7, 64),
+        encode.ebreak,
+    });
+    for (0..warps) |which| fixture.launch(@intCast(which));
+    try fixture.settle();
+
+    try std.testing.expectEqual(@as(u32, warps), fixture.word(0));
+
+    // Each warp was answered a different number. Added together rather than in order, because
+    // which warp claims which slot is the host scheduler's business and not the card's.
+    var seen: u32 = 0;
+    for (0..warps) |which| seen += fixture.word(16 + which);
+    try std.testing.expectEqual(@as(u32, warps * (warps - 1) / 2), seen);
+}
 test "warps add to one word of the fabric without losing a count" {
     var fixture: Fixture = .{ .gpa = std.testing.allocator };
     try fixture.open();

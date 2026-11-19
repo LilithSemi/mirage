@@ -471,11 +471,15 @@ pub fn write(self: *Core, within: u64, value: u32) void {
         // The aperture addresses more words than a build need hold. A write past what this one
         // holds lands nowhere, which is the trap the program words register exists to close.
         if (word >= self.program.len) return;
-        // A word that changes is what tells an engine to forget what it made of the program.
-        // The hardware fetches from the aperture and has no cache for a rewrite to make stale, so
-        // a host writes the next kernel over the last one and strobes no flush for it. An engine
-        // that keeps what it compiled would run the kernel before this one, with nothing to say
-        // it had.
+        // A word that changes is what tells an engine to forget what it made of the program. A
+        // core whose program lives in this aperture fetches from it and has no cache for a
+        // rewrite to make stale, so a host writes the next kernel over the last one and strobes
+        // no flush for it. An engine that kept what it compiled would run the kernel before this
+        // one, with nothing to say it had.
+        //
+        // A build whose instruction store is a cache is a different core: there a rewrite without
+        // the strobe really can run stale, and a model of one would have to keep it rather than
+        // forget here.
         if (self.program[@intCast(word)] != value) {
             if (self.engine) |engine| engine.flush(engine.ctx);
         }
