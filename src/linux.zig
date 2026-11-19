@@ -208,15 +208,19 @@ const Aperture = struct {
     machine: *backend.kvm.Machine,
     bridge: *const device.PciHost,
     fabric: []u8,
+    /// How much of the fabric the window shows. The blocks past it are reached over the engine and
+    /// belong to no region, so giving the guest more than this lands memory on whatever the bridge
+    /// placed next, which is the card's own registers.
+    window: usize,
     mapped: bool = false,
 
     /// Give the guest the window as memory, if the guest has placed it somewhere yet. The card
     /// asks on its first access, and a fault the hypervisor could not decode asks again, because a
     /// renderer can reach the window that way before anything else has touched it.
     fn install(self: *Aperture) bool {
-        if (self.mapped or self.fabric.len == 0) return false;
+        if (self.mapped or self.window == 0 or self.fabric.len < self.window) return false;
         const base = self.bridge.baseOf(0, device.Glacier.window_region) orelse return false;
-        _ = self.machine.vm.addMemoryHeld(base, self.fabric) catch return false;
+        _ = self.machine.vm.addMemoryHeld(base, self.fabric[0..self.window]) catch return false;
         self.mapped = true;
         return true;
     }
@@ -230,7 +234,7 @@ const Aperture = struct {
         const self: *Aperture = @ptrCast(@alignCast(ctx));
         const what = self.machine.undecodable orelse return false;
         const base = self.bridge.baseOf(0, device.Glacier.window_region) orelse return false;
-        if (what.at < base or what.at - base >= self.fabric.len) return false;
+        if (what.at < base or what.at - base >= self.window) return false;
         if (!self.install()) return false;
         self.machine.undecodable = null;
         return true;
@@ -894,7 +898,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []cons
     // The engine answers for the reads of its own rom, and the bridge is what counts them: the
     // card never sees one, because the bridge serves the image itself.
     if (wanted != null) gpu.rom_reads = &bridge.rom_reads;
-    var aperture: Aperture = .{ .machine = &machine, .bridge = &bridge, .fabric = fabric };
+    var aperture: Aperture = .{ .machine = &machine, .bridge = &bridge, .fabric = fabric, .window = @intCast(shape.window.len) };
     if (wanted != null) gpu.becomes_memory = aperture.memoryise();
 
     if (options.pci) {
@@ -1185,13 +1189,13 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []cons
         // difference is said here, with the word that stopped it: a count alone sends whoever
         // reads it hunting through hundreds of words for the one that is not ours.
         if (runner) |each| {
-        if (gpu.core) |one| {
-            // What a driver asked the card to do, which beside the work it did says how much of a
-            // run is the asking. A board pays bus round trips for every one of these.
-            if (one.launches != 0) {
-                try say.print("glacier: {d} launches, {d} program words written, {d} flush strobes\n", .{ one.launches, one.program_writes, one.flushes });
+            if (gpu.core) |one| {
+                // What a driver asked the card to do, which beside the work it did says how much of a
+                // run is the asking. A board pays bus round trips for every one of these.
+                if (one.launches != 0) {
+                    try say.print("glacier: {d} launches, {d} program words written, {d} flush strobes\n", .{ one.launches, one.program_writes, one.flushes });
+                }
             }
-        }
             if (each.compiled != 0) {
                 try say.print("glacier: compiled {d} regions in {d} ms, after {d} program rewrites\n", .{ each.compiled, each.compiling / std.time.ns_per_ms, each.flushes });
             }
