@@ -1174,6 +1174,10 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []cons
         if (gpu.strayed != 0) {
             try say.print("glacier: {d} accesses named fabric the card does not have\n", .{gpu.strayed});
         }
+        // How many frames a driver meant to show, which beside the run's length is its frame rate.
+        if (gpu.flips != 0) {
+            try say.print("glacier: the scanout moved {d} times, and a mode was asked for {d}\n", .{ gpu.flips, gpu.mode_selects });
+        }
         // Every warp is taken down before anything is said about them, because a kernel that
         // never ends is still running while a report is written.
         if (gpu.core) |*each| each.quiet();
@@ -1181,6 +1185,16 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []cons
         // difference is said here, with the word that stopped it: a count alone sends whoever
         // reads it hunting through hundreds of words for the one that is not ours.
         if (runner) |each| {
+        if (gpu.core) |one| {
+            // What a driver asked the card to do, which beside the work it did says how much of a
+            // run is the asking. A board pays bus round trips for every one of these.
+            if (one.launches != 0) {
+                try say.print("glacier: {d} launches, {d} program words written, {d} flush strobes\n", .{ one.launches, one.program_writes, one.flushes });
+            }
+        }
+            if (each.compiled != 0) {
+                try say.print("glacier: compiled {d} regions in {d} ms, after {d} program rewrites\n", .{ each.compiled, each.compiling / std.time.ns_per_ms, each.flushes });
+            }
             if (each.refused != 0) {
                 try say.print("glacier: {d} kernels used words this host cannot run, first 0x{x:0>8} at word {d}\n", .{ each.refused, each.refused_word, each.refused_at });
             }

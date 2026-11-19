@@ -57,6 +57,15 @@ io: std.Io = undefined,
 /// kernel nothing could run reads to a guest like a kernel that faulted, and the difference
 /// belongs to whoever is running this program.
 compiled: u64 = 0,
+/// How often a host rewrote a program and this let go of what it had made of the last one.
+flushes: u64 = 0,
+/// What the program says now, and whether it has to be read again. A rewrite only says the words
+/// moved, so the stamp is taken when a region is next wanted rather than on every rewrite.
+stamp: u64 = 0,
+stale: bool = true,
+/// How long the compiles took, in nanoseconds, so a run says whether the time went into making
+/// code or into running it.
+compiling: u64 = 0,
 refused: u64 = 0,
 /// The first word of a refused kernel that nothing decodes, and where it sits. A count alone
 /// sends whoever reads it hunting through a kernel of hundreds of words, so the model says which
@@ -79,10 +88,17 @@ stopped_at: u32 = 0,
 /// back.
 pub const refused_code: u32 = 0xffff_ffff;
 
+/// How many regions this keeps before it lets go of all of them. A few programs of a few hundred
+/// words each sit well inside it.
+const kept_regions = 1024;
+
 pub const Region = struct {
     /// The byte offset into the aperture the region starts at.
     entry: u32,
     code: vulcan.native.CodeBuffer,
+    /// Which program this was made of. A driver that swaps between a few programs rewrites the
+    /// aperture every time, and code made of one program says nothing about another.
+    stamp: u64,
 };
 
 /// What one warp holds: the state the compiled code reads and writes, and whoever answers the
@@ -267,15 +283,21 @@ fn flush(ctx: *anyopaque) void {
     const self: *Jit = @ptrCast(@alignCast(ctx));
     self.lock.lockUncancelable(self.io);
     defer self.lock.unlock(self.io);
+    self.flushes += 1;
 
-    // A host may strobe flush while a warp is inside compiled code. Freeing those pages would take
-    // the ground out from under a running thread, so a flush only forgets the region here and the
-    // pages go when the engine does. Room for them was taken when each one was compiled, because a
-    // flush that could not take a region cannot leave it to run either.
-    for (self.held.items) |each| {
-        self.spent.appendAssumeCapacity(each.code);
+    // Nothing is thrown away here. A driver swaps between a few programs and rewrites the aperture
+    // for each one, so code made earlier is wanted again within the same draw, and compiling it
+    // once a rewrite costs more than every other thing this model does. What a region was made of
+    // is what says whether it still answers, so the words are read again when one is next wanted.
+    self.stale = true;
+
+    // A guest that uploads program after program would otherwise keep every one of them. Letting
+    // go of the lot at a bound is a cost paid once, and the pages wait for the engine to go
+    // because a warp may be inside one of them.
+    if (self.held.items.len >= kept_regions) {
+        for (self.held.items) |each| self.spent.appendAssumeCapacity(each.code);
+        self.held.clearRetainingCapacity();
     }
-    self.held.clearRetainingCapacity();
 }
 
 /// The compiled region a warp at this program counter runs, compiling it where this is the first
@@ -295,12 +317,20 @@ fn blame(self: *Jit, program: []const u32) void {
 fn regionFor(self: *Jit, pc: u32, program: []const u32) !Run {
     self.lock.lockUncancelable(self.io);
     defer self.lock.unlock(self.io);
+    // What the words say now. Reading them again costs a pass over a few hundred of them, once a
+    // rewrite, against compiling a region of them, which is a thousand times that.
+    if (self.stale) {
+        self.stamp = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(program));
+        self.stale = false;
+    }
 
     for (self.held.items) |*each| {
-        if (each.entry == pc) return each.code.entry(Run, 0);
+        if (each.entry == pc and each.stamp == self.stamp) return each.code.entry(Run, 0);
     }
 
     var func = ir.function.Function.init(self.allocator);
+    var began: std.os.linux.timespec = undefined;
+    _ = std.os.linux.clock_gettime(.MONOTONIC, &began);
     defer func.deinit();
 
     lift.region(self.allocator, &func, program, pc, self.lanes) catch {
@@ -319,7 +349,10 @@ fn regionFor(self: *Jit, pc: u32, program: []const u32) !Run {
     // Room for every region held, not for this one alone: a flush lets go of all of them at once
     // and cannot ask for memory, so what it will need is taken here.
     try self.spent.ensureUnusedCapacity(self.allocator, self.held.items.len + 1);
-    try self.held.append(self.allocator, .{ .entry = pc, .code = code });
+    try self.held.append(self.allocator, .{ .entry = pc, .code = code, .stamp = self.stamp });
+    var ended: std.os.linux.timespec = undefined;
+    _ = std.os.linux.clock_gettime(.MONOTONIC, &ended);
+    self.compiling += @intCast((ended.sec - began.sec) * std.time.ns_per_s + (ended.nsec - began.nsec));
     self.compiled += 1;
     return self.held.items[self.held.items.len - 1].code.entry(Run, 0);
 }
