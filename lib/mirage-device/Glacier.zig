@@ -68,6 +68,10 @@ pub const prototype_fabric_size = prototype_window_size + 0x2000;
 /// behind it, so a window this far from the rest needs no memory to answer with.
 pub const core_window_at = 0x1001_0000;
 
+/// Where the fabric serves its own copy of the device table. Every generated tree puts it here,
+/// and a reader that cannot reach the copy the link holds has only this address.
+pub const fabric_table_at = 0x1000_1000;
+
 /// What the engine answers at the first word. A driver that reads anything else has found a
 /// different card.
 pub const id: u32 = 0x48444d41;
@@ -556,6 +560,7 @@ pub const Build = struct {
         PoolPainted,
         TooManyWarps,
         CoreInWindow,
+        TableInWindow,
     };
 
     /// A card written the way a caller writes one: a board to start from, then what to change
@@ -735,6 +740,14 @@ pub const Build = struct {
             if (self.core_at < self.window.at + self.fabricSize() and
                 self.window.at < self.core_at + Core.window_size) return error.CoreInWindow;
         }
+
+        // The fabric serves the table at an address of its own, so a window placed over it would
+        // answer a reader with memory where it expects a table.
+        if (fabric_table_at >= self.window.at and
+            fabric_table_at - self.window.at < self.fabricSize())
+        {
+            return error.TableInWindow;
+        }
     }
 
     /// What to tell a caller who asked for a card nobody can build. One sentence each: a caller
@@ -757,6 +770,7 @@ pub const Build = struct {
             error.PoolPainted => "the memory the card hands out covers the frame buffer",
             error.TooManyWarps => "a core holds between one and sixteen warps",
             error.CoreInWindow => "the core's window lands inside the aperture",
+            error.TableInWindow => "the device table the fabric serves lands inside the aperture",
         };
     }
 };
@@ -1361,9 +1375,25 @@ fn memoryWord(self: *Glacier, at: u64) ?*[4]u8 {
     return self.fabric[@intCast(within)..][0..4];
 }
 
-/// One word of the fabric: the display block where the address is inside it, and the card's
-/// memory everywhere else. There is one fabric, and the engine and the window are two ways in.
+/// One word of the device table where the fabric serves it, or nothing where the address is not
+/// inside it.
+///
+/// The same table the first region carries, at the address every generated tree puts it. A reader
+/// with a link that holds a table of its own reads it there; one with no way to reach that reads
+/// this copy, which is the only address such a reader has compiled in.
+fn fabricTableWord(self: *Glacier, at: u64) ?u32 {
+    if (at < fabric_table_at) return null;
+    const within = at - fabric_table_at;
+    if (within >= registers_size) return null;
+    self.table_reads += 1;
+    if (within == 0 and self.entryCount() != 0) self.table_found += 1;
+    return self.tableWord(within);
+}
+
+/// One word of the fabric: a block where the address is inside one, and the card's memory
+/// everywhere else. There is one fabric, and the engine and the window are two ways in.
 fn fabricRead(self: *Glacier, at: u64) ?u32 {
+    if (self.fabricTableWord(at)) |value| return value;
     if (self.displayWord(at)) |value| return value;
     if (self.poolWord(at)) |value| return value;
     if (self.coreWord(at)) |value| return value;
@@ -1374,6 +1404,8 @@ fn fabricRead(self: *Glacier, at: u64) ?u32 {
 /// Returns whether the write landed. A write into the display block reaches a register rather than
 /// memory, and nothing here changes a mode, so it is taken and dropped.
 fn fabricWrite(self: *Glacier, at: u64, value: u32) bool {
+    // The table is read only wherever it is served, so a write to it is taken and dropped.
+    if (at >= fabric_table_at and at - fabric_table_at < registers_size) return true;
     // What the card has left over is the card's to say. A driver reads it and does not write it.
     if (self.poolWord(at) != null) return true;
     // The core window takes writes: a program is written into it, and a launch is a write to one
@@ -1878,6 +1910,26 @@ test "the table names the window the region covers" {
     try testing.expectEqual(true, described.regions[window_region].prefetchable);
 }
 
+test "the fabric serves the table at the address a reader has compiled in" {
+    var fixture: Fixture = .{};
+    var one = fixture.card();
+    one.aperture = .{ .at = Fixture.fabric_at, .len = fixture.fabric_bytes.len };
+
+    // A reader whose link holds no table of its own has this address and nothing else, so it
+    // reads the copy the fabric serves, through the engine like everything else out there.
+    arm(&one);
+    try testing.expectEqual(table_id, through(&one, &fixture, fabric_table_at));
+    try testing.expectEqual(
+        peek(&one, table_at + 0x08),
+        through(&one, &fixture, fabric_table_at + 0x08),
+    );
+
+    // Read only wherever it is served: a write is taken, and the words do not change.
+    std.mem.writeInt(u32, fixture.host_bytes[0..4], 0, .little);
+    push(&one, Fixture.host_at, fabric_table_at, 4, false, 9);
+    try testing.expectEqual(Failure.none, recordAt(&fixture, 2).code);
+    try testing.expectEqual(table_id, through(&one, &fixture, fabric_table_at));
+}
 test "the second entry is past the first, at the stride the header gives" {
     var fixture: Fixture = .{};
     var one = fixture.card();
