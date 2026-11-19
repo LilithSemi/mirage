@@ -59,6 +59,13 @@ pub const Reason = enum {
 };
 
 /// What a run needs beyond the hypervisor itself.
+
+/// Whoever can make a fault the hypervisor refused go away.
+pub const Recover = struct {
+    ctx: *anyopaque,
+    /// True when something changed and the guest is worth entering again.
+    again: *const fn (ctx: *anyopaque) bool,
+};
 pub const Run = struct {
     bus: *device.Bus,
     /// Guest memory, so a device with a queue can reach what the driver published.
@@ -80,6 +87,11 @@ pub const Run = struct {
     /// time. A machine with one CPU passes none: there is nothing to race with, and a lock nobody
     /// contends for still costs something on every exit.
     guard: ?Guard = null,
+    /// What to try when the hypervisor cannot carry on. A guest that paints a device aperture does
+    /// it with instructions no hypervisor can decode, and the answer is to give the guest memory
+    /// there and let the instruction run again rather than to serve the access. This says whether
+    /// something changed, and a true answer means enter the guest again.
+    recover: ?Recover = null,
     /// Port-mapped devices, for an x86 guest that writes to I/O ports rather than memory.
     /// aarch64 never produces port exits, so leaving this null is correct there and on x86
     /// before a serial device is attached.
@@ -155,7 +167,20 @@ pub fn run(hv: Backend, vcpu: Backend.VcpuId, options: Run) RunError!Reason {
         // Entering the guest is the one thing that must not be done holding anything: it does not
         // come back until the guest leaves, and a CPU waiting inside the hypervisor holding the lock
         // would stop every other CPU getting at a device.
-        switch (try hv.run(vcpu)) {
+        // A fault the hypervisor will not carry past is not always the end: an aperture a guest
+        // paints has to become memory, and then the instruction that could not be decoded runs
+        // again and lands there. Asking costs nothing on a run where nothing faults.
+        const left_guest = hv.run(vcpu) catch |err| {
+            if (err != error.HypervisorFault) return err;
+            const each = options.recover orelse return err;
+            take(options);
+            const changed = each.again(each.ctx);
+            release(options);
+            if (!changed) return err;
+            continue;
+        };
+
+        switch (left_guest) {
             .mmio_write => |write| {
                 take(options);
                 defer release(options);

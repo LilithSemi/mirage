@@ -194,6 +194,41 @@ fn driveTracked(
     host.driveCpu(hv, id, options);
 }
 
+/// Turns the card's window into memory the first time a guest reaches it with an instruction the
+/// hypervisor cannot decode.
+///
+/// A renderer paints an aperture with pair stores, post indexed stores and whatever else it likes,
+/// and none of those leave a syndrome, so a region that traps cannot serve them. Memory can, and
+/// the card's threads read the same bytes, which is what the hardware does.
+///
+/// Where the window sits is the guest's to choose: firmware writes the address into the base
+/// register, so this waits for the fault rather than guessing when enumeration finished. The card
+/// is the only function this runner puts on the bus, so its slot is the first one.
+const Aperture = struct {
+    machine: *backend.kvm.Machine,
+    bridge: *const device.PciHost,
+    fabric: []u8,
+    mapped: bool = false,
+
+    fn again(ctx: *anyopaque) bool {
+        const self: *Aperture = @ptrCast(@alignCast(ctx));
+        if (self.mapped or self.fabric.len == 0) return false;
+
+        const what = self.machine.undecodable orelse return false;
+        const base = self.bridge.baseOf(0, device.Glacier.window_region) orelse return false;
+        if (what.at < base or what.at - base >= self.fabric.len) return false;
+
+        _ = self.machine.vm.addMemoryHeld(base, self.fabric) catch return false;
+        self.mapped = true;
+        self.machine.undecodable = null;
+        return true;
+    }
+
+    fn recover(self: *Aperture) core.Launch.Recover {
+        return .{ .ctx = self, .again = Aperture.again };
+    }
+};
+
 fn stopOthers(threads: []const std.Thread, slots: []const CpuSlot, end: *Host) void {
     end.stopping.store(true, .release);
 
@@ -1012,6 +1047,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []cons
     // What every CPU is given. A machine with one CPU gets no lock, because there is nothing for it to
     // race with and a lock nobody contends for still costs something on every exit.
     var shared: Shared = .{};
+    var aperture: Aperture = .{ .machine = &machine, .bridge = &bridge, .fabric = fabric };
     const driving: core.Launch.Run = .{
         .bus = &bus,
         .memory = &memory,
@@ -1021,6 +1057,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []cons
         .host = end.launchHost(),
         .guard = if (options.cpus > 1) shared.guard() else null,
         .ports = if (port_bus) |*one| one else null,
+        .recover = aperture.recover(),
     };
 
     // The other CPUs run on threads of their own. Each waits inside the hypervisor until the guest asks
