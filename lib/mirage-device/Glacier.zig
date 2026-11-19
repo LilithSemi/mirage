@@ -870,6 +870,9 @@ painted: u64 = 0,
 /// so these two are counted apart: the first says the driver painted, the second says something
 /// else could, and only the second says the published address was usable.
 painted_through_window: u64 = 0,
+/// Asked once, the first time anything reaches the window.
+becomes_memory: ?Memoryise = null,
+asked_memory: bool = false,
 /// Bytes the window served, wherever in the fabric they went. Counted beside the frame buffer
 /// numbers because a zero here says nothing came through the window at all, which is a different
 /// fault from something arriving somewhere nobody expected.
@@ -1473,7 +1476,16 @@ fn carry(self: *Glacier, host: u64, local: u64, length: u32, to_host: bool, move
 
 /// The aperture is fabric memory seen directly, which is what lets a frame buffer be written by
 /// the guest rather than carried by the engine.
+
+/// Say, once, that the window is worth being memory. The access that asks is still served here.
+fn askMemory(self: *Glacier) void {
+    if (self.asked_memory) return;
+    const each = self.becomes_memory orelse return;
+    self.asked_memory = true;
+    each.now(each.ctx);
+}
 fn windowRead(self: *Glacier, offset: u64, size: Bus.Size) u64 {
+    self.askMemory();
     const each = self.aperture orelse return 0;
     const bytes: u64 = @backingInt(size);
 
@@ -1502,6 +1514,7 @@ fn windowRead(self: *Glacier, offset: u64, size: Bus.Size) u64 {
 }
 
 fn windowWrite(self: *Glacier, offset: u64, size: Bus.Size, value: u64) void {
+    self.askMemory();
     const each = self.aperture orelse return;
     const bytes: u64 = @backingInt(size);
 
@@ -2302,6 +2315,17 @@ pub fn frame(self: *Glacier) void {
 ///
 /// Whoever wants a picture of the screen takes it from here and makes one: what the pixels mean is
 /// the format the display reports, and turning that into a file is not a device's work.
+/// Whoever can give the guest the window as memory instead of as a region that traps.
+///
+/// A word at a time through a trap costs a guest more than a megabyte a second, and a frame is
+/// three megabytes, so a card whose window only traps is one no renderer can use. The card cannot
+/// do this itself: where its window sits in the guest is the guest's to choose, and only the
+/// runner can turn host memory into guest memory.
+pub const Memoryise = struct {
+    ctx: *anyopaque,
+    now: *const fn (ctx: *anyopaque) void,
+};
+
 pub fn screen(self: *const Glacier) ?[]const u8 {
     if (!self.covers()) return null;
     const shown = self.display orelse return null;

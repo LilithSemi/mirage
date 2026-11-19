@@ -210,18 +210,34 @@ const Aperture = struct {
     fabric: []u8,
     mapped: bool = false,
 
+    /// Give the guest the window as memory, if the guest has placed it somewhere yet. The card
+    /// asks on its first access, and a fault the hypervisor could not decode asks again, because a
+    /// renderer can reach the window that way before anything else has touched it.
+    fn install(self: *Aperture) bool {
+        if (self.mapped or self.fabric.len == 0) return false;
+        const base = self.bridge.baseOf(0, device.Glacier.window_region) orelse return false;
+        _ = self.machine.vm.addMemoryHeld(base, self.fabric) catch return false;
+        self.mapped = true;
+        return true;
+    }
+
+    fn asked(ctx: *anyopaque) void {
+        const self: *Aperture = @ptrCast(@alignCast(ctx));
+        _ = self.install();
+    }
+
     fn again(ctx: *anyopaque) bool {
         const self: *Aperture = @ptrCast(@alignCast(ctx));
-        if (self.mapped or self.fabric.len == 0) return false;
-
         const what = self.machine.undecodable orelse return false;
         const base = self.bridge.baseOf(0, device.Glacier.window_region) orelse return false;
         if (what.at < base or what.at - base >= self.fabric.len) return false;
-
-        _ = self.machine.vm.addMemoryHeld(base, self.fabric) catch return false;
-        self.mapped = true;
+        if (!self.install()) return false;
         self.machine.undecodable = null;
         return true;
+    }
+
+    fn memoryise(self: *Aperture) device.Glacier.Memoryise {
+        return .{ .ctx = self, .now = Aperture.asked };
     }
 
     fn recover(self: *Aperture) core.Launch.Recover {
@@ -878,6 +894,8 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []cons
     // The engine answers for the reads of its own rom, and the bridge is what counts them: the
     // card never sees one, because the bridge serves the image itself.
     if (wanted != null) gpu.rom_reads = &bridge.rom_reads;
+    var aperture: Aperture = .{ .machine = &machine, .bridge = &bridge, .fabric = fabric };
+    if (wanted != null) gpu.becomes_memory = aperture.memoryise();
 
     if (options.pci) {
         if (platform.pci) |each| {
@@ -1047,7 +1065,6 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []cons
     // What every CPU is given. A machine with one CPU gets no lock, because there is nothing for it to
     // race with and a lock nobody contends for still costs something on every exit.
     var shared: Shared = .{};
-    var aperture: Aperture = .{ .machine = &machine, .bridge = &bridge, .fabric = fabric };
     const driving: core.Launch.Run = .{
         .bus = &bus,
         .memory = &memory,
