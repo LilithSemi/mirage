@@ -471,6 +471,14 @@ pub fn write(self: *Core, within: u64, value: u32) void {
         // The aperture addresses more words than a build need hold. A write past what this one
         // holds lands nowhere, which is the trap the program words register exists to close.
         if (word >= self.program.len) return;
+        // A word that changes is what tells an engine to forget what it made of the program.
+        // The hardware fetches from the aperture and has no cache for a rewrite to make stale, so
+        // a host writes the next kernel over the last one and strobes no flush for it. An engine
+        // that keeps what it compiled would run the kernel before this one, with nothing to say
+        // it had.
+        if (self.program[@intCast(word)] != value) {
+            if (self.engine) |engine| engine.flush(engine.ctx);
+        }
         self.program[@intCast(word)] = value;
         self.program_writes += 1;
         return;
@@ -1190,16 +1198,22 @@ const threaded_tests = if (!threaded) struct {} else struct {
         var fixture: Fixture = .{};
         var one = fixture.core(faker.engine(threads.io()));
 
-        // The sequence a host uses to run a second, different kernel on the same core: the new
-        // words, the strobe that says the old ones are gone, then the launch.
+        // A word that changes forgets by itself: the hardware fetches from the aperture and a
+        // host strobes nothing when it writes the next kernel over the last one.
         one.write(program_at, 0x0010_0073);
-        one.write(reg.control, control_run | control_flush);
         try testing.expectEqual(@as(u32, 1), faker.flushed);
+
+        // The same word again is not a rewrite, and the strobe is the other way a host says the
+        // old words are gone.
+        one.write(program_at, 0x0010_0073);
+        try testing.expectEqual(@as(u32, 1), faker.flushed);
+        one.write(reg.control, control_run | control_flush);
+        try testing.expectEqual(@as(u32, 2), faker.flushed);
 
         launch(&one, 0, 0);
         try settle(&one);
         defer one.quiet();
-        try testing.expectEqual(@as(u32, 1), faker.flushed);
+        try testing.expectEqual(@as(u32, 2), faker.flushed);
     }
 
     test "the debug view reads the register file the engine holds" {

@@ -493,6 +493,36 @@ test "a kernel reads what its host staged for it" {
     try std.testing.expectEqual(@as(u32, 64), fixture.word(2));
 }
 
+test "a kernel rewritten in the aperture is the one that runs" {
+    var fixture: Fixture = .{ .gpa = std.testing.allocator };
+    try fixture.open();
+    defer fixture.close();
+
+    fixture.load(&.{
+        rv.lui(.x1, windowHigh()),
+        rv.addi(.x2, .x0, 11),
+        rv.sw(.x2, .x1, 0),
+        encode.ebreak,
+    });
+    fixture.launch(1);
+    try fixture.settle();
+    try std.testing.expectEqual(@as(u32, 11), fixture.word(0));
+
+    // Another kernel at the same entry. A host rewrites the aperture between kernels and strobes
+    // no flush for it, because the hardware has no cache for a rewrite to make stale, so whoever
+    // keeps what it compiled has to notice the words changed. A model that keeps the first one
+    // runs the wrong kernel and faults nothing, which is the worst way to be wrong.
+    fixture.load(&.{
+        rv.lui(.x1, windowHigh()),
+        rv.addi(.x2, .x0, 22),
+        rv.sw(.x2, .x1, 0),
+        encode.ebreak,
+    });
+    fixture.launch(1);
+    try fixture.settle();
+    try std.testing.expectEqual(@as(u32, 22), fixture.word(0));
+    try std.testing.expectEqual(@as(u64, 2), fixture.jit.compiled);
+}
 test "warps add to one word of the fabric without losing a count" {
     var fixture: Fixture = .{ .gpa = std.testing.allocator };
     try fixture.open();
