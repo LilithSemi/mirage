@@ -58,7 +58,6 @@ pub const Run = extern struct {
         data: [16]u64,
     };
 
-
     /// What the kernel can say about an access it could not decode: the syndrome bits it did get,
     /// and the address the guest was reaching for.
     pub const ArmNisv = extern struct {

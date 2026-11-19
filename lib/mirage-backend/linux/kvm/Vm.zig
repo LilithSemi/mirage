@@ -150,7 +150,6 @@ pub fn createWithType(vm_type: u64) Error!Vm {
     return .{ .kvm = kvm, .fd = vm_fd, .sev_es = vm_type == 3 };
 }
 
-
 /// `struct kvm_enable_cap`.
 const EnableCap = extern struct {
     cap: u32,
@@ -337,7 +336,6 @@ pub fn deinit(self: *Vm) void {
     _ = linux.close(self.kvm);
     self.* = undefined;
 }
-
 
 /// Give the guest memory the VMM already holds, at `gpa`.
 ///

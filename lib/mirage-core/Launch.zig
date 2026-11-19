@@ -59,7 +59,6 @@ pub const Reason = enum {
 };
 
 /// What a run needs beyond the hypervisor itself.
-
 /// Whoever can make a fault the hypervisor refused go away.
 pub const Recover = struct {
     ctx: *anyopaque,
