@@ -61,6 +61,8 @@ refused: u64 = 0,
 /// The first word of a refused kernel that nothing decodes, and where it sits. A count alone
 /// sends whoever reads it hunting through a kernel of hundreds of words, so the model says which
 /// word it was: the same question took an afternoon once.
+/// Lanes the card holds, which the lift compiles each region for.
+lanes: u32 = 0,
 refused_word: u32 = 0,
 refused_at: u32 = 0,
 
@@ -99,6 +101,10 @@ pub const Parts = struct {
     scratch_at: u64,
     /// Resident warps, which is how much state there is to hold.
     warps: u8,
+    /// Lanes the card's datapath holds. The lift is given it so the loop over lanes becomes
+    /// straight line code rather than four turns through memory, which is most of what a kernel
+    /// of vector words costs.
+    lanes: u8 = 0,
 };
 
 pub const Error = error{
@@ -122,6 +128,7 @@ pub fn init(allocator: std.mem.Allocator, parts: Parts) Error!Jit {
         .fabric_at = @intCast(parts.fabric_at),
         .scratch = parts.scratch,
         .scratch_at = @intCast(parts.scratch_at),
+        .lanes = parts.lanes,
         .room = try allocator.alignedAlloc(u8, .of(State), @as(usize, parts.warps) * @sizeOf(State)),
     };
 }
@@ -287,7 +294,7 @@ fn regionFor(self: *Jit, pc: u32, program: []const u32) !Run {
     var func = ir.function.Function.init(self.allocator);
     defer func.deinit();
 
-    lift.region(self.allocator, &func, program, pc) catch {
+    lift.region(self.allocator, &func, program, pc, self.lanes) catch {
         self.refused += 1;
         self.blame(program);
         return error.Refused;
@@ -385,6 +392,7 @@ const Fixture = struct {
             .scratch = self.scratch,
             .scratch_at = shape.scratchAt(),
             .warps = shape.core.?.warps,
+            .lanes = shape.core.?.lanes,
         });
         self.card = shape.card(.{
             .memory = &self.memory,

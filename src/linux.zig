@@ -787,6 +787,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []cons
         .scratch = scratch,
         .scratch_at = shape.scratchAt(),
         .warps = shape.core.?.warps,
+        .lanes = shape.core.?.lanes,
     }) else null;
     defer if (runner) |*each| each.deinit();
 

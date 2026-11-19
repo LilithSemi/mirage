@@ -611,6 +611,7 @@ test "a real linux kernel boots far enough to speak" {
         .scratch = scratch,
         .scratch_at = shape.scratchAt(),
         .warps = shape.core.?.warps,
+        .lanes = shape.core.?.lanes,
     }) else null;
     defer if (runner) |*each| each.deinit();
 
