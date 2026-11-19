@@ -511,11 +511,15 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []cons
     // memory they write into goes away. Declared here, which is after the memory, so it runs
     // before it.
     defer if (gpu.core) |*each| each.quiet();
-    if (wanted != null) std.debug.assert(gpu.covers());
+    // A build with no display has no rows for a window to cover.
+    if (shape.display != null) std.debug.assert(gpu.covers());
 
     var bridge: device.PciHost = .{};
     var bridge_memory: device.PciHost.Window = .{ .host = &bridge, .at = arm64.fdt.pci_memory_base };
     var bridge_memory64: device.PciHost.Window = .{ .host = &bridge, .at = arm64.fdt.pci_memory64_base };
+    // The engine answers for the reads of its own rom, and the bridge is what counts them: the
+    // card never sees one, because the bridge serves the image itself.
+    if (wanted != null) gpu.rom_reads = &bridge.rom_reads;
     if (wanted != null) std.debug.assert(bridge.add(gpu.function(.{ .device = 1 })));
     if (options.pci) {
         attached.add(bridge.device(arm64.fdt.ecam_base));

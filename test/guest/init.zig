@@ -1040,18 +1040,32 @@ const glacier = struct {
     /// The engine behind the first region, which carries words between this guest's memory and
     /// the fabric. Nothing outside the window can be reached any other way.
     const engine: u32 = 0x4844_4d41;
-    const control = 0x04;
-    const status = 0x08;
-    const host_low = 0x0c;
-    const host_high = 0x10;
-    const local_low = 0x14;
-    const local_high = 0x18;
-    const length = 0x1c;
-    const start: u32 = 1 << 0;
-    const clear: u32 = 1 << 1;
-    const to_host: u32 = 1 << 2;
-    const done: u32 = 1 << 1;
-    const failed: u32 = 1 << 2;
+    const engine_caps = 0x04;
+    const control = 0x08;
+    const status = 0x0c;
+    const irq_cause = 0x10;
+    const ring_low = 0x20;
+    const ring_high = 0x24;
+    const ring_log2 = 0x28;
+    const ring_head = 0x2c;
+    const ring_tail = 0x30;
+    /// The words of one descriptor, and the write that commits it.
+    const push = 0x80;
+    const push_commit = 0x9c;
+    const enable: u32 = 1 << 0;
+    const engine_reset: u32 = 1 << 1;
+    const halted: u32 = 1 << 1;
+    /// What a descriptor asks for: device to host, as a flag of its own.
+    const to_host: u32 = 1 << 0;
+
+    /// The record ring, in this guest's own memory. Four slots hold three records, which is more
+    /// than a driver running one descriptor at a time needs. It sits in the second half of the
+    /// engine page, so the words a transfer carries and the records that answer them cannot land
+    /// on each other.
+    const ring_offset = 0x800;
+    const ring_slots = 4;
+    const ring_size = 2;
+    const record_bytes = 16;
 
     /// The device table, and the blocks this driver looks for in it.
     const table = 0x100;
@@ -1098,6 +1112,9 @@ const Card = struct {
     /// use to it.
     page: usize,
     page_at: u64,
+    /// The slot the next record goes into, and the cookie of the last descriptor committed.
+    tail: u32 = 0,
+    cookie: u32 = 0,
 
     fn reg(self: Card, at: usize) u32 {
         return offBus(self.regs + at);
@@ -1115,27 +1132,73 @@ const Card = struct {
         @as(*volatile u32, @ptrFromInt(self.page + index * 4)).* = value;
     }
 
-    /// Move words between the page and the fabric, and say whether the engine finished. A driver
-    /// clears what the last transfer left, stages both addresses and the count, then starts.
-    fn move(self: Card, at: u64, words: u32, out: bool) bool {
-        self.put(glacier.control, glacier.clear);
-        self.put(glacier.host_low, @truncate(self.page_at));
-        self.put(glacier.host_high, @truncate(self.page_at >> 32));
-        self.put(glacier.local_low, @truncate(at));
-        self.put(glacier.local_high, @truncate(at >> 32));
-        self.put(glacier.length, words);
-        self.put(glacier.control, glacier.start | if (out) 0 else glacier.to_host);
-        const state = self.reg(glacier.status);
-        return state & glacier.done != 0 and state & glacier.failed == 0;
+    /// Reset the engine, give it the ring, then enable it.
+    ///
+    /// The ring takes writes only while the engine is idle with both pointers at zero, which is
+    /// the state a reset leaves, so this order is the only one that works. The readback separates
+    /// a ring the engine took from one it dropped.
+    fn arm(self: *Card) bool {
+        self.put(glacier.control, glacier.engine_reset);
+        if (self.reg(glacier.control) & glacier.engine_reset != 0) return false;
+
+        const ring_at = self.page_at + glacier.ring_offset;
+        self.put(glacier.ring_low, @truncate(ring_at));
+        self.put(glacier.ring_high, @truncate(ring_at >> 32));
+        self.put(glacier.ring_log2, glacier.ring_size);
+        if (self.reg(glacier.ring_low) != @as(u32, @truncate(ring_at))) return false;
+        if (self.reg(glacier.ring_log2) != glacier.ring_size) return false;
+
+        self.tail = 0;
+        self.put(glacier.control, glacier.enable);
+        return true;
+    }
+
+    /// The four words of one record, read out of this guest's own memory.
+    fn record(self: Card, slot: u32) [4]u32 {
+        const from = (glacier.ring_offset + slot * glacier.record_bytes) / 4;
+        return .{ self.word(from), self.word(from + 1), self.word(from + 2), self.word(from + 3) };
+    }
+
+    /// Move words between the page and the fabric, and say whether the engine carried them.
+    ///
+    /// A descriptor goes in through the push registers and a write to the commit runs it. The
+    /// engine answers with a record in the ring and moves the tail on, so a transfer is finished
+    /// when the tail reaches the next slot. A halt writes no record for some faults, so the status
+    /// is read beside the tail. The record carries the cookie of the descriptor it answers, which
+    /// is what tells it apart from a record an earlier descriptor left in the same slot.
+    fn move(self: *Card, at: u64, words: u32, out: bool) bool {
+        const slot = self.tail;
+        const next = (slot + 1) % glacier.ring_slots;
+        self.cookie += 1;
+        const bytes = words * 4;
+
+        self.put(glacier.push + 0x00, @truncate(self.page_at));
+        self.put(glacier.push + 0x04, @truncate(self.page_at >> 32));
+        self.put(glacier.push + 0x08, @truncate(at));
+        self.put(glacier.push + 0x0c, @truncate(at >> 32));
+        self.put(glacier.push + 0x10, bytes);
+        self.put(glacier.push + 0x14, if (out) 0 else glacier.to_host);
+        self.put(glacier.push + 0x18, self.cookie);
+        self.put(glacier.push_commit, 1);
+
+        if (self.reg(glacier.ring_tail) != next) return false;
+        if (self.reg(glacier.status) & glacier.halted != 0) return false;
+
+        const answer = self.record(slot);
+        // The slot is freed before the record is judged, so a run of refused records cannot fill
+        // the ring and stop the engine.
+        self.tail = next;
+        self.put(glacier.ring_head, next);
+        return answer[0] == self.cookie and answer[1] & 0xff == 0 and answer[2] == bytes;
     }
 
     /// One word of the fabric, wherever in it the word sits.
-    fn fabric(self: Card, at: u64) ?u32 {
+    fn fabric(self: *Card, at: u64) ?u32 {
         if (!self.move(at, 1, false)) return null;
         return self.word(0);
     }
 
-    fn setFabric(self: Card, at: u64, value: u32) bool {
+    fn setFabric(self: *Card, at: u64, value: u32) bool {
         self.setWord(0, value);
         return self.move(at, 1, true);
     }
@@ -1416,6 +1479,12 @@ fn card() void {
     };
     one.page = page.at;
     one.page_at = page.physical;
+
+    // The engine takes no descriptor until it has a ring to answer in and an enable.
+    if (!one.arm()) {
+        say("card: the engine would not take the record ring\n");
+        return;
+    }
 
     if (display_at == 0) {
         say("card: the table names no display\n");

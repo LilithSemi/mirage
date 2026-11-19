@@ -53,13 +53,14 @@ fn saw(ctx: *anyopaque, what: device.Glacier.Event) void {
     const self: *Trace = @ptrCast(@alignCast(ctx));
     switch (what) {
         .transfer => |one| self.line(
-            \\{{"event":"transfer","to_host":{},"host":{d},"local":{d},"words":{d},"moved":{d},"error":{d}}}
+            \\{{"event":"transfer","to_host":{},"host":{d},"local":{d},"bytes":{d},"moved":{d},"cookie":{d},"error":{d}}}
         , .{
             one.to_host,
             one.host,
             one.local,
-            one.words,
+            one.bytes,
             one.moved,
+            one.cookie,
             @backingInt(one.failure),
         }),
         .mode => |one| self.line(

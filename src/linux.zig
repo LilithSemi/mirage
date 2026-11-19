@@ -832,8 +832,13 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []cons
     defer if (gpu.core) |*each| each.quiet();
     // A window that does not cover every row of the frame buffer is a card firmware refuses. The
     // settings were held to this before the guest started, so reaching it here is a mistake in
-    // how the card was placed and not in what the caller asked for.
-    if (wanted != null) std.debug.assert(gpu.covers());
+    // how the card was placed and not in what the caller asked for. A build with no display has
+    // no rows to cover.
+    if (shape.display != null) std.debug.assert(gpu.covers());
+
+    // The engine answers for the reads of its own rom, and the bridge is what counts them: the
+    // card never sees one, because the bridge serves the image itself.
+    if (wanted != null) gpu.rom_reads = &bridge.rom_reads;
 
     if (options.pci) {
         if (platform.pci) |each| {

@@ -73,15 +73,16 @@ pub const core_window_at = 0x1001_0000;
 pub const id: u32 = 0x48444d41;
 
 /// What the hard block in this build reports, from its generated parameters rather than from the
-/// module's name: the largest payload the function can take, and a link of one lane at two and a
-/// half gigatransfers a second.
+/// module's name: the largest payload the function can take, and a link of one lane.
 ///
-/// The speed is worth more than a constant. One lane at that rate carries about two hundred
-/// megabytes a second after encoding, which is where the board's memory already sits, so the link
-/// and the memory run out together. A model that claimed five would report twice the budget the
-/// card has, and an aperture sized against that number would be sized against nothing.
+/// The speed is worth more than a constant, so a board carries its own rather than the card. One
+/// lane at the first generation carries about two hundred megabytes a second after encoding,
+/// which is where the AX7203's memory already sits, so the link and the memory run out together
+/// on that board. The KC705 trains at the second generation through a GTX, and a model that
+/// reported the first for it would report half the budget that card has.
 const max_payload: u3 = 1;
-const link_speed: u4 = 1;
+pub const gen1: u4 = 1;
+pub const gen2: u4 = 2;
 const link_width: u6 = 1;
 /// The low power state the link supports, which is L0s and not L1.
 const link_aspm: u2 = 1;
@@ -90,47 +91,130 @@ const link_aspm: u2 = 1;
 /// index; a driver uses byte offsets, and these are those.
 const reg = struct {
     const id = 0x00;
-    /// Write only. Reads answer zero.
-    const control = 0x04;
-    /// Read only. The engine owns every bit of it.
-    const status = 0x08;
-    const host_low = 0x0c;
-    const host_high = 0x10;
-    const local_low = 0x14;
-    const local_high = 0x18;
-    /// In words rather than bytes, and so is `completed`.
-    const length = 0x1c;
-    const completed = 0x20;
-    const data = 0x24;
-    const error_code = 0x28;
+    const caps = 0x04;
+    const control = 0x08;
+    const status = 0x0c;
+    const irq_cause = 0x10;
+    const irq_mask = 0x14;
+    /// Completions that match no read in flight. Nothing here can make one.
+    const stale = 0x18;
+    /// Option rom reads in the low half, and the completions they were answered with in the high
+    /// half.
+    const rom_status = 0x1c;
+    const ring_low = 0x20;
+    const ring_high = 0x24;
+    /// The log of the slot count rather than the count.
+    const ring_log2 = 0x28;
+    /// The slot a driver has read up to, and the slot the engine writes next.
+    const ring_head = 0x2c;
+    const ring_tail = 0x30;
+    const debug = 0x34;
+    const reset_counts = 0x38;
+    const phy_status = 0x3c;
+    /// The words of one descriptor, and the write that commits it.
+    const push = 0x80;
+    const push_commit = 0x9c;
 };
 
-/// Start a transfer, and only when busy is clear. The engine here finishes inside the write, so
-/// busy is never set and a start is never refused for it.
-const control_start: u32 = 1 << 0;
-/// Clear done, the error and the error code without starting anything. What a driver writes
-/// before it sets a transfer up.
-const control_clear: u32 = 1 << 1;
-/// Set means device to host.
-const control_to_host: u32 = 1 << 2;
+/// A descriptor, by word of the push registers. The local address has a high word in the registers
+/// and none in this fabric, so a high word that is not zero is a range the card cannot reach
+/// rather than a word to pass over.
+const push_words = 7;
+const desc = struct {
+    const host_low = 0;
+    const host_high = 1;
+    const local_low = 2;
+    const local_high = 3;
+    const length = 4;
+    const flags = 5;
+    const cookie = 6;
+};
+
+/// What a descriptor asks for: the direction, and a message when its record lands. Nothing here
+/// sends a message, so the second is taken and never acted on.
+const flag_to_host: u32 = 1 << 0;
+const flag_irq: u32 = 1 << 1;
+
+const control_enable: u32 = 1 << 0;
+/// Asks the engine to reset itself. The hardware clears the bit when the reset finishes, and a
+/// reset here finishes inside the write, so a driver polling for it reads it clear at once.
+const control_engine_reset: u32 = 1 << 1;
+/// Takes descriptors from a ring in host memory instead of the push registers. This build has no
+/// ring fetcher, so the bit cannot be set and the status says the queue is the source.
+const control_ring_source: u32 = 1 << 2;
 
 const status_busy: u32 = 1 << 0;
-const status_done: u32 = 1 << 1;
-const status_failed: u32 = 1 << 2;
-/// The direction of the transfer that ran, not the one that is about to.
-const status_to_host: u32 = 1 << 3;
+const status_halted: u32 = 1 << 1;
+/// A commit arrived with the queue full, and that descriptor is lost.
+const status_overflow: u32 = 1 << 2;
+const status_ring_source: u32 = 1 << 3;
+const status_state_shift = 4;
+const status_code_shift = 8;
+const status_free_shift = 16;
 
-/// What the engine puts in the error code. Two of these are faults on the wire between the card
-/// and the fabric, which nothing in a model can produce: a completion with a bad status, and a
-/// completion of the wrong type. The host access failing is the nearest thing a model has to the
-/// first, because a word the engine could not place is a completion that did not come back.
+/// The states a driver can read out of the status, of the eleven the engine has. The rest are
+/// steps of a transfer that finishes inside one access here, so nothing can read them.
+const state_idle: u32 = 0;
+const state_load: u32 = 1;
+const state_record_wait: u32 = 8;
+
+/// Descriptors the queue holds, as this build's engine is generated.
+const queue_depth = 2;
+
+/// Which read only words the card was built with. The option rom counters are there for a card
+/// given a rom. The reset counters are not: no model can send a reset that reaches a phy, and a
+/// driver reads zeros as gateware without the counters rather than as a reset that did nothing.
+const caps_rom_status: u32 = 1 << 2;
+const caps_reset_status: u32 = 1 << 3;
+
+/// Why the engine would raise an interrupt. A driver clears a cause by writing it back.
+const cause_done: u32 = 1 << 0;
+const cause_error: u32 = 1 << 1;
+
+/// What the engine puts in a record and in the status. Harbor's own numbering, which is the
+/// contract rather than a description: a driver answers the two timeouts with one errno and
+/// everything else with another.
 pub const Failure = enum(u8) {
     none = 0,
-    completion_status = 1,
-    completion_type = 2,
-    zero_length = 4,
-    fabric = 5,
+    /// A completion with a bad status. The nearest thing a model has: a word the engine could not
+    /// place in host memory is a completion that never came back.
+    completion = 1,
+    timeout = 2,
+    poisoned = 3,
+    fabric = 4,
+    /// The local address and the length do not fit the fabric's address width.
+    local_range = 5,
+    length = 6,
+    /// A host address, a local address or a length that is not a multiple of four.
+    alignment = 7,
+    /// The host range crosses the top of the address space.
+    host_range = 8,
+    zero_length = 9,
+    desc_ring = 10,
+    /// The completion ring is not one the engine can write: no slots, or an end past the top of
+    /// the address space. The engine halts and writes no record, so a driver that waits for the
+    /// tail alone waits for ever.
+    cpl_ring = 11,
+    fabric_timeout = 12,
 };
+
+/// The sixteen bytes the engine writes to the ring when a descriptor finishes.
+pub const Record = struct {
+    cookie: u32,
+    code: Failure,
+    moved: u32,
+    /// Which commit made the descriptor this answers.
+    source: u16,
+};
+
+/// A descriptor as the queue holds it, with the commit that made it.
+const Queued = struct {
+    words: [push_words]u32,
+    seq: u16,
+};
+
+/// How large one record is: four words, as the ring is laid out.
+const record_bytes = 16;
 
 /// Where the device table sits in the first region, and how it is laid out.
 pub const table_at = 0x100;
@@ -256,14 +340,16 @@ pub const Event = union(enum) {
     transfer: Transfer,
     mode: Mode,
 
-    /// One run of the engine, after it finished. The address and the length are what the driver
-    /// asked for, and the count is how far it got, so a refused transfer says both.
+    /// One run of the engine, after it finished. The address and the length are what the
+    /// descriptor asked for, and the count is how far the engine got, so a refused transfer says
+    /// both.
     pub const Transfer = struct {
         to_host: bool,
         host: u64,
         local: u64,
-        words: u32,
+        bytes: u32,
         moved: u32,
+        cookie: u32,
         failure: Failure,
     };
 
@@ -300,6 +386,8 @@ pub const Build = struct {
     /// Where the core's window sits in the fabric. Nowhere near the aperture on any board, because
     /// a core's registers and a frame buffer are not near each other.
     core_at: u64 = core_window_at,
+    /// What the endpoint of this board trains at.
+    speed: u4 = gen1,
 
     /// A page for the block that reports the mode and a page for the block that reports the
     /// memory, both past the window so a guest painting the frame buffer cannot write over what
@@ -332,12 +420,27 @@ pub const Build = struct {
         .core = Core.gc1mi,
     };
 
+    /// `chenega-v1-kc705`, as `devices.nix` writes it: thirty two megabytes of window into the
+    /// board's five hundred and twelve of dram, and no display at all.
+    ///
+    /// The picture comes through the window and not from a block on the card, so a driver that
+    /// looked for a display here finds none, and that is the build rather than a fault. Every
+    /// byte of the window is memory a driver may hand out, because no frame buffer is placed in
+    /// it for a driver to paint around.
+    pub const kc705: Build = .{
+        .window = .{ .at = 0x8000_0000, .len = 32 * 1024 * 1024 },
+        .pool = .{ .at = 0x8000_0000, .len = 32 * 1024 * 1024 },
+        .core = Core.gc1mi,
+        .speed = gen2,
+    };
+
     /// The board of this name. `prototype` is this runner's own card, and the rest are spelled the
     /// way `devices.nix` spells them.
     pub fn named(name: []const u8) ?Build {
         const every = [_]struct { []const u8, Build }{
             .{ "prototype", prototype },
             .{ "chenega-v1-ax7203", ax7203 },
+            .{ "chenega-v1-kc705", kc705 },
         };
         for (every) |each| {
             if (std.mem.eql(u8, each[0], name)) return each[1];
@@ -432,6 +535,7 @@ pub const Build = struct {
             } else null,
             .core_at = self.core_at,
             .rom = parts.rom,
+            .speed = self.speed,
         };
     }
 
@@ -637,7 +741,7 @@ pub const Build = struct {
     /// wrote one setting wrongly, not a program.
     pub fn trouble(what: Error) []const u8 {
         return switch (what) {
-            error.UnknownBoard => "no board is called that, and this models prototype and chenega-v1-ax7203",
+            error.UnknownBoard => "no board is called that, and this models prototype, chenega-v1-ax7203 and chenega-v1-kc705",
             error.UnknownCore => "no core is called that, and the profiles are gc1.n, gc1.mi, gc1.s, gc1.f and gc1.ma",
             error.UnknownFormat => "a format is xr24 or ar24",
             error.UnknownOutput => "an output is hdmi, dvi or rgb",
@@ -683,18 +787,44 @@ display: ?Display = null,
 display_at: u64 = 0,
 /// The expansion rom image, or nothing for a card built without one.
 rom: []const u8 = &.{},
+/// What the link trains at, which belongs to the board rather than to the card.
+speed: u4 = gen1,
 
-host: u64 = 0,
-local: u64 = 0,
-length: u32 = 0,
-completed: u32 = 0,
-data: u32 = 0,
+/// The descriptor the push registers hold. A read gives back what was written, as the hardware's
+/// own staging registers do, and a commit copies it into the queue.
+stage: [push_words]u32 = @splat(0),
+/// The queue, and how many descriptors are in it. The engine takes one at a time and runs it to
+/// the end, so a descriptor waits here only while the engine is off or halted.
+queue: [queue_depth]Queued = @splat(.{ .words = @splat(0), .seq = 0 }),
+queued: usize = 0,
+/// Descriptors committed through the push registers. A record carries this, so a driver can tell
+/// a record of its own descriptor from one an earlier descriptor left behind.
+push_seq: u16 = 0,
+/// The bits of control a driver may leave set.
+control: u32 = 0,
+halted: bool = false,
+overflow: bool = false,
+/// What halted the engine. It stays in the status until a reset clears it.
 failure: Failure = .none,
-done: bool = false,
-/// Whether a transfer is in flight. The hardware gates a start on this and drops one silently
-/// while it is set, so the model does too.
-busy: bool = false,
-to_host: bool = false,
+cause: u32 = 0,
+mask: u32 = 0,
+/// The completion ring: where it is in host memory, how many slots it has, and the two pointers.
+ring_at: u64 = 0,
+ring_log2: u32 = 0,
+ring_head: u32 = 0,
+ring_tail: u32 = 0,
+/// Which pass over the ring this is. A record carries it, so a driver reading a slot tells this
+/// pass's record from the one the pass before left in the same slot. The hardware starts at one.
+ring_phase: u1 = 1,
+/// A record the ring had no room for. The engine moves the data and then waits for a slot, so a
+/// driver that stops advancing the head stops the engine with the transfer already done.
+held: ?Record = null,
+/// Option rom reads the bridge served, where a runner wired the card to the bridge that serves
+/// its rom. A card with no wire reports no counters and says so in caps.
+rom_reads: ?*const u64 = null,
+/// Engine resets a driver asked for. Not a register: the hardware counts the resets that reach it
+/// from the link, which no model can send, and this counts the ones it can.
+resets: u64 = 0,
 
 /// How many transfers were started. Not a register: a test needs to tell a transfer that moved
 /// nothing from one that never began.
@@ -756,7 +886,7 @@ pub fn function(self: *Glacier, at: PciHost.Address) PciHost.Function {
             .msi = true,
             .express = .{
                 .max_payload = max_payload,
-                .speed = link_speed,
+                .speed = self.speed,
                 .width = link_width,
                 .aspm = link_aspm,
             },
@@ -950,25 +1080,50 @@ fn tableWord(self: *const Glacier, within: u64) u32 {
 
 fn statusWord(self: *const Glacier) u32 {
     var value: u32 = 0;
-    if (self.done) value |= status_done;
-    if (self.failure != .none) value |= status_failed;
-    if (self.to_host) value |= status_to_host;
+    if (self.halted) value |= status_halted;
+    if (self.overflow) value |= status_overflow;
+    if (self.held != null or self.queued != 0) value |= status_busy;
+    const state: u32 = if (self.held != null)
+        state_record_wait
+    else if (self.queued != 0) state_load else state_idle;
+    value |= state << status_state_shift;
+    value |= @as(u32, @backingInt(self.failure)) << status_code_shift;
+    value |= @as(u32, @intCast(queue_depth - self.queued)) << status_free_shift;
     return value;
+}
+
+/// Whether the words the option rom counters sit in are built, which is whether a runner wired
+/// this card to the bridge that serves its rom.
+fn capsWord(self: *const Glacier) u32 {
+    return if (self.rom_reads == null) 0 else caps_rom_status;
+}
+
+fn romStatusWord(self: *const Glacier) u32 {
+    const counter = self.rom_reads orelse return 0;
+    // Every read the bridge served was answered inside the access, so the two halves count the
+    // same accesses. Each half wraps at sixteen bits, as the hardware's counters do.
+    const served: u32 = @truncate(counter.* & 0xffff);
+    return served | (served << 16);
 }
 
 fn registerWord(self: *Glacier, at: u64) u32 {
     if (at >= table_at) return self.tableWord(at - table_at);
+    if (at >= reg.push and at < reg.push + push_words * 4) {
+        return self.stage[@intCast((at - reg.push) / 4)];
+    }
     return switch (at) {
         reg.id => id,
+        reg.caps => self.capsWord(),
+        reg.control => self.control,
         reg.status => self.statusWord(),
-        reg.host_low => @truncate(self.host),
-        reg.host_high => @truncate(self.host >> 32),
-        reg.local_low => @truncate(self.local),
-        reg.local_high => @truncate(self.local >> 32),
-        reg.length => self.length,
-        reg.completed => self.completed,
-        reg.data => self.data,
-        reg.error_code => @backingInt(self.failure),
+        reg.irq_cause => self.cause,
+        reg.irq_mask => self.mask,
+        reg.rom_status => self.romStatusWord(),
+        reg.ring_low => @truncate(self.ring_at),
+        reg.ring_high => @truncate(self.ring_at >> 32),
+        reg.ring_log2 => self.ring_log2,
+        reg.ring_head => self.ring_head,
+        reg.ring_tail => self.ring_tail,
         else => 0,
     };
 }
@@ -1008,54 +1163,185 @@ fn write(ctx: *anyopaque, region: usize, offset: u64, size: Bus.Size, value: u64
     if (size != .word or offset % 4 != 0) return;
 
     const word: u32 = @truncate(value);
+    if (offset >= reg.push and offset < reg.push + push_words * 4) {
+        self.stage[@intCast((offset - reg.push) / 4)] = word;
+        return;
+    }
     switch (offset) {
-        reg.control => self.start(word),
-        reg.host_low => self.host = (self.host & 0xFFFF_FFFF_0000_0000) | word,
-        reg.host_high => self.host = (@as(u64, word) << 32) | (self.host & 0xFFFF_FFFF),
-        reg.local_low => self.local = (self.local & 0xFFFF_FFFF_0000_0000) | word,
-        reg.local_high => self.local = (@as(u64, word) << 32) | (self.local & 0xFFFF_FFFF),
-        reg.length => self.length = word,
+        reg.control => self.wrote(word),
+        // A cause clears on the write of a one, which is how a driver says it has seen it.
+        reg.irq_cause => self.cause &= ~word,
+        reg.irq_mask => self.mask = word & (cause_done | cause_error),
+        // The low four bits of the base are always zero. A driver reads the base back to tell a
+        // ring the engine took from one it dropped, so what it reads is the address the engine
+        // will write to rather than the one it asked for.
+        reg.ring_low => self.ring_at = (self.ring_at & 0xFFFF_FFFF_0000_0000) |
+            (word & ~@as(u32, 0xf)),
+        reg.ring_high => self.ring_at = (@as(u64, word) << 32) | (self.ring_at & 0xFFFF_FFFF),
+        reg.ring_log2 => self.ring_log2 = word,
+        reg.ring_head => {
+            self.ring_head = word;
+            self.drain();
+        },
+        reg.push_commit => self.commit(),
         else => {},
     }
 }
 
-fn start(self: *Glacier, word: u32) void {
-    if (word & control_clear != 0) {
-        self.done = false;
-        self.failure = .none;
-    }
-    if (word & control_start == 0) return;
+/// A write to control: a reset, or the bits a driver may leave set.
+fn wrote(self: *Glacier, word: u32) void {
+    if (word & control_engine_reset != 0) return self.reset();
+    // The source bit is the only other one, and this build has no ring fetcher, so a driver that
+    // asks for a ring stays on the queue rather than being answered with a source that is not
+    // there.
+    self.control = word & control_enable;
+    self.drain();
+}
 
-    // A start while a transfer is in flight is dropped, with no error and no done, which is what
-    // the hardware does with it. One access runs to the end before the next begins here, so a
-    // guest cannot reach this today; an engine that carried a transfer across several could.
-    if (self.busy) return;
-
-    // A start clears everything the last transfer left behind, so a driver that reads a count or
-    // an error after one is reading this transfer's and never the one before.
-    self.to_host = word & control_to_host != 0;
-    self.done = false;
+/// Clears the halt, the queue and both ring pointers, which is the state an engine reset leaves.
+/// Where the ring is and how large it is survive, because the hardware keeps them.
+fn reset(self: *Glacier) void {
+    self.control = 0;
+    self.halted = false;
+    self.overflow = false;
     self.failure = .none;
-    self.completed = 0;
-    self.data = 0;
+    self.queued = 0;
+    self.held = null;
+    self.ring_head = 0;
+    self.ring_tail = 0;
+    self.ring_phase = 1;
+    self.resets += 1;
+}
+
+/// Takes the descriptor the push registers hold.
+///
+/// The queue takes it whether or not the engine is enabled, which is what the hardware does: a
+/// driver that commits before it enables leaves descriptors waiting rather than losing them. A
+/// commit with the queue full loses that descriptor and says so in the status.
+fn commit(self: *Glacier) void {
+    self.push_seq +%= 1;
+    if (self.queued == queue_depth) {
+        self.overflow = true;
+        return;
+    }
+    self.queue[self.queued] = .{ .words = self.stage, .seq = self.push_seq };
+    self.queued += 1;
+    self.drain();
+}
+
+/// Runs what the queue holds, for as long as the engine can run it. An engine that is off, halted,
+/// or waiting for a slot in the ring stops here with its descriptors still queued.
+fn drain(self: *Glacier) void {
+    if (self.held) |record| {
+        if (!self.place(record)) return;
+        self.held = null;
+    }
+    while (self.queued != 0 and !self.halted and self.control & control_enable != 0) {
+        const each = self.queue[0];
+        for (1..self.queued) |index| self.queue[index - 1] = self.queue[index];
+        self.queued -= 1;
+        self.run(each);
+        if (self.held != null) return;
+    }
+}
+
+/// How many slots the ring has, or nothing where it is not a ring the engine can write.
+fn ringSlots(self: *const Glacier) ?u32 {
+    if (self.ring_log2 == 0 or self.ring_log2 >= 32) return null;
+    const slots = @as(u64, 1) << @intCast(self.ring_log2);
+    _ = std.math.add(u64, self.ring_at, slots * record_bytes) catch return null;
+    return @intCast(slots);
+}
+
+/// Writes a record to the ring and moves the tail on. Returns whether the ring had room: a full
+/// ring makes the engine wait, which is what the hardware does with one.
+fn place(self: *Glacier, record: Record) bool {
+    const slots = self.ringSlots() orelse return false;
+    const next = (self.ring_tail + 1) % slots;
+    // The ring holds one record fewer than it has slots, because a tail that caught the head
+    // would read as a ring with nothing in it.
+    if (next == self.ring_head % slots) return false;
+
+    const words = [_]u32{
+        record.cookie,
+        @as(u32, self.ring_phase) << 31 | @backingInt(record.code),
+        record.moved,
+        record.source,
+    };
+    var bytes: [record_bytes]u8 = undefined;
+    for (words, 0..) |word, index| {
+        std.mem.writeInt(u32, bytes[index * 4 ..][0..4], word, .little);
+    }
+    self.memory.write(self.ring_at + @as(u64, self.ring_tail) * record_bytes, &bytes) catch {
+        // A ring in memory the host does not have is a record that never came back. The engine
+        // halts rather than waiting for a slot nobody will free.
+        self.halted = true;
+        self.failure = .completion;
+        self.cause |= cause_error;
+        return true;
+    };
+    self.ring_tail = next;
+    if (next == 0) self.ring_phase = ~self.ring_phase;
+    return true;
+}
+
+/// What the engine refuses a descriptor for, or nothing where it will run it. The order is the
+/// hardware's.
+fn refuse(each: Queued) ?Failure {
+    const host = (@as(u64, each.words[desc.host_high]) << 32) | each.words[desc.host_low];
+    const length = each.words[desc.length];
+    if ((host | each.words[desc.local_low] | length) & 3 != 0) return .alignment;
+    if (length == 0) return .zero_length;
+    // The local address is thirty two bits on this fabric, so a high word of its own, or an end
+    // past the top of those thirty two bits, is a range the card cannot reach.
+    if (each.words[desc.local_high] != 0) return .local_range;
+    _ = std.math.add(u32, each.words[desc.local_low], length) catch return .local_range;
+    _ = std.math.add(u64, host, length) catch return .host_range;
+    return null;
+}
+
+/// Runs one descriptor: what the engine refuses it for, then the move, then the record.
+fn run(self: *Glacier, each: Queued) void {
+    const host = (@as(u64, each.words[desc.host_high]) << 32) | each.words[desc.host_low];
+    const local: u64 = each.words[desc.local_low];
+    const length = each.words[desc.length];
+    const to_host = each.words[desc.flags] & flag_to_host != 0;
     self.transfers += 1;
 
-    self.busy = true;
-    self.move();
-    self.busy = false;
+    // A ring the engine cannot write halts it with no record at all, so a driver that waits for
+    // the tail has to read the status beside it. Checked before anything else, because a refused
+    // descriptor is reported by a record.
+    if (self.ringSlots() == null) {
+        self.halted = true;
+        self.failure = .cpl_ring;
+        self.cause |= cause_error;
+        return;
+    }
 
-    // Done is set whether the transfer finished or failed. A driver waits for done and then reads
-    // the error, so an engine that left done clear on a failure would leave it waiting.
-    self.done = true;
-
+    var moved: u32 = 0;
+    const failure = refuse(each) orelse self.carry(host, local, length, to_host, &moved);
+    if (failure != .none) {
+        self.halted = true;
+        self.failure = failure;
+    }
+    self.cause |= if (failure == .none) cause_done else cause_error;
     self.tell(.{ .transfer = .{
-        .to_host = self.to_host,
-        .host = self.host,
-        .local = self.local,
-        .words = self.length,
-        .moved = self.completed,
-        .failure = self.failure,
+        .to_host = to_host,
+        .host = host,
+        .local = local,
+        .bytes = length,
+        .moved = moved,
+        .cookie = each.words[desc.cookie],
+        .failure = failure,
     } });
+
+    const record: Record = .{
+        .cookie = each.words[desc.cookie],
+        .code = failure,
+        .moved = moved,
+        .source = each.seq,
+    };
+    if (!self.place(record)) self.held = record;
 }
 
 fn tell(self: *Glacier, what: Event) void {
@@ -1126,58 +1412,31 @@ fn landed(self: *Glacier, at: u64, bytes: u64, through_window: bool) void {
     if (at >= each.at and at < each.at + each.len) self.outside_framebuffer += bytes;
 }
 
-fn move(self: *Glacier) void {
-    if (self.length == 0) {
-        self.failure = .zero_length;
-        return;
-    }
+/// Moves the words of one descriptor, and says what stopped it. The count is kept as each word
+/// lands, so a transfer that stopped half way says how far it got.
+fn carry(self: *Glacier, host: u64, local: u64, length: u32, to_host: bool, moved: *u32) Failure {
+    var taken: u32 = 0;
+    while (taken < length) : (taken += 4) {
+        // Neither of these can leave its own address space: a descriptor whose end would is
+        // refused before the engine takes it.
+        const from = host + taken;
+        const at = local + taken;
 
-    var moved: u32 = 0;
-    while (moved < self.length) : (moved += 1) {
-        const step = @as(u64, moved) * 4;
-
-        // Both addresses and the length come from the guest, so a step past the top of the address
-        // space is the fault of the end the address belonged to rather than a wrap into a low
-        // address that answers. Guest memory refuses a word whose own end overflows, so the host
-        // end cannot reach this; the fabric end can, and does.
-        const host = std.math.add(u64, self.host, step) catch {
-            self.failure = .completion_status;
-            return;
-        };
-        const local = std.math.add(u64, self.local, step) catch {
-            self.failure = .fabric;
-            return;
-        };
-
-        if (self.to_host) {
-            const word = self.fabricRead(local) orelse {
-                self.failure = .fabric;
-                return;
-            };
+        if (to_host) {
+            const word = self.fabricRead(at) orelse return .fabric;
             var bytes: [4]u8 = undefined;
             std.mem.writeInt(u32, &bytes, word, .little);
-            self.memory.write(host, &bytes) catch {
-                self.failure = .completion_status;
-                return;
-            };
-            self.data = word;
+            self.memory.write(from, &bytes) catch return .completion;
         } else {
-            var taken: [4]u8 = undefined;
-            self.memory.read(host, &taken) catch {
-                self.failure = .completion_status;
-                return;
-            };
-            const word = std.mem.readInt(u32, &taken, .little);
-            if (!self.fabricWrite(local, word)) {
-                self.failure = .fabric;
-                return;
-            }
-            self.landed(local, 4, false);
-            self.data = word;
+            var bytes: [4]u8 = undefined;
+            self.memory.read(from, &bytes) catch return .completion;
+            const word = std.mem.readInt(u32, &bytes, .little);
+            if (!self.fabricWrite(at, word)) return .fabric;
+            self.landed(at, 4, false);
         }
-        // Counted as each word lands, so a transfer that stopped half way says how far it got.
-        self.completed += 1;
+        moved.* += 4;
     }
+    return .none;
 }
 
 /// The aperture is fabric memory seen directly, which is what lets a frame buffer be written by
@@ -1242,7 +1501,7 @@ fn windowWrite(self: *Glacier, offset: u64, size: Bus.Size, value: u64) void {
 /// A card, the memory it moves words to and from, and the fabric it owns. Holds its own storage,
 /// because a `GuestMemory` borrows the regions it is given.
 const Fixture = struct {
-    host_bytes: [64]u8 = @splat(0),
+    host_bytes: [256]u8 = @splat(0),
     fabric_bytes: [64]u8 = @splat(0),
     regions: [1]GuestMemory.Region = undefined,
     memory: GuestMemory = undefined,
@@ -1250,6 +1509,10 @@ const Fixture = struct {
     const host_at = 0x4000_0000;
     // The same address the prototype card uses, so a test can take the prototype mode as it is.
     const fabric_at = Glacier.prototype_window_at;
+    /// Where the record ring sits, and how many slots it has. Past the bytes a transfer uses, so
+    /// a record that landed on data would be a fault a test can see.
+    const ring_at = host_at + 128;
+    const ring_log2 = 3;
 
     fn card(self: *Fixture) Glacier {
         self.regions = .{.{
@@ -1276,6 +1539,49 @@ fn put(one: *Glacier, at: u64, value: u32) void {
     handler.vtable.write(handler.ctx, 0, at, .word, value);
 }
 
+/// Arms the ring and enables the engine, which is what a driver does before its first descriptor.
+fn arm(one: *Glacier) void {
+    put(one, reg.control, control_engine_reset);
+    put(one, reg.ring_low, Fixture.ring_at);
+    put(one, reg.ring_high, 0);
+    put(one, reg.ring_log2, Fixture.ring_log2);
+    put(one, reg.control, control_enable);
+}
+
+/// Pushes one descriptor and commits it.
+fn push(one: *Glacier, host: u64, local: u64, bytes: u32, to_host: bool, cookie: u32) void {
+    put(one, reg.push + 4 * desc.host_low, @truncate(host));
+    put(one, reg.push + 4 * desc.host_high, @truncate(host >> 32));
+    put(one, reg.push + 4 * desc.local_low, @truncate(local));
+    put(one, reg.push + 4 * desc.local_high, @truncate(local >> 32));
+    put(one, reg.push + 4 * desc.length, bytes);
+    put(one, reg.push + 4 * desc.flags, if (to_host) flag_to_host else 0);
+    put(one, reg.push + 4 * desc.cookie, cookie);
+    put(one, reg.push_commit, 1);
+}
+
+/// A record out of the ring, read the way a driver reads one: out of its own memory.
+fn recordAt(fixture: *Fixture, slot: u64) Record {
+    const from: usize = @intCast(Fixture.ring_at - Fixture.host_at + slot * record_bytes);
+    const bytes = fixture.host_bytes[from..][0..record_bytes];
+    return .{
+        .cookie = std.mem.readInt(u32, bytes[0..4], .little),
+        .code = @fromBackingInt(@as(u8, @truncate(std.mem.readInt(u32, bytes[4..8], .little)))),
+        .moved = std.mem.readInt(u32, bytes[8..12], .little),
+        .source = @truncate(std.mem.readInt(u32, bytes[12..16], .little)),
+    };
+}
+
+/// What the status says the engine is doing.
+fn engineState(one: *Glacier) u32 {
+    return (peek(one, reg.status) >> status_state_shift) & 0xf;
+}
+
+/// What halted the engine, as the status carries it.
+fn halt(one: *Glacier) u32 {
+    return (peek(one, reg.status) >> status_code_shift) & 0xff;
+}
+
 test "the engine says which card it is" {
     var fixture: Fixture = .{};
     var one = fixture.card();
@@ -1283,9 +1589,9 @@ test "the engine says which card it is" {
     // A driver reads this first and stops if it is anything else, so the whole model rests on it.
     try testing.expectEqual(id, peek(&one, reg.id));
 
-    // Control is write only, and nothing has run, so the status is clear.
+    // Nothing has run, and the queue is empty, which is what the free count says.
     try testing.expectEqual(@as(u32, 0), peek(&one, reg.control));
-    try testing.expectEqual(@as(u32, 0), peek(&one, reg.status));
+    try testing.expectEqual(@as(u32, queue_depth) << status_free_shift, peek(&one, reg.status));
 }
 
 test "a transfer to the host carries the fabric into guest memory" {
@@ -1293,24 +1599,22 @@ test "a transfer to the host carries the fabric into guest memory" {
     @memcpy(fixture.fabric_bytes[0..8], &[_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 });
     var one = fixture.card();
 
-    put(&one, reg.host_low, Fixture.host_at);
-    put(&one, reg.host_high, 0);
-    put(&one, reg.local_low, Fixture.fabric_at);
-    put(&one, reg.local_high, 0);
-    // In words, not bytes. A model that took bytes here would move a quarter of what was asked.
-    put(&one, reg.length, 2);
-    put(&one, reg.control, control_start | control_to_host);
+    arm(&one);
+    // In bytes, not words. A model that took words here would move four times what was asked.
+    push(&one, Fixture.host_at, Fixture.fabric_at, 8, true, 0x1234);
 
     try testing.expectEqualSlices(u8, &[_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 }, fixture.host_bytes[0..8]);
 
-    // Done, no error, and the direction of the transfer that ran.
-    try testing.expectEqual(status_done | status_to_host, peek(&one, reg.status));
-    try testing.expectEqual(@as(u32, 0), peek(&one, reg.error_code));
+    // The tail names the slot the next record goes into, and the record carries the cookie of the
+    // descriptor it answers. A driver reads both before it believes the data.
+    try testing.expectEqual(@as(u32, 1), peek(&one, reg.ring_tail));
+    const answer = recordAt(&fixture, 0);
+    try testing.expectEqual(@as(u32, 0x1234), answer.cookie);
+    try testing.expectEqual(Failure.none, answer.code);
+    try testing.expectEqual(@as(u32, 8), answer.moved);
 
-    // The driver refuses a transfer unless this reads back exactly the length it asked for, so it
-    // counts words and not bytes either.
-    try testing.expectEqual(@as(u32, 2), peek(&one, reg.completed));
-    try testing.expectEqual(@as(u32, 0x0807_0605), peek(&one, reg.data));
+    try testing.expectEqual(@as(u32, 0), peek(&one, reg.status) & status_halted);
+    try testing.expectEqual(cause_done, peek(&one, reg.irq_cause));
 }
 
 test "a transfer from the host carries guest memory into the fabric" {
@@ -1318,48 +1622,69 @@ test "a transfer from the host carries guest memory into the fabric" {
     @memcpy(fixture.host_bytes[0..4], &[_]u8{ 0xde, 0xad, 0xbe, 0xef });
     var one = fixture.card();
 
-    put(&one, reg.host_low, Fixture.host_at);
-    put(&one, reg.local_low, Fixture.fabric_at + 0x10);
-    put(&one, reg.length, 1);
-    put(&one, reg.control, control_start);
+    arm(&one);
+    push(&one, Fixture.host_at, Fixture.fabric_at + 0x10, 4, false, 1);
 
-    try testing.expectEqualSlices(u8, &[_]u8{ 0xde, 0xad, 0xbe, 0xef }, fixture.fabric_bytes[0x10..0x14]);
-
-    // Direction clear in the status, because the transfer that ran went the other way.
-    try testing.expectEqual(status_done, peek(&one, reg.status));
-    try testing.expectEqual(@as(u32, 1), peek(&one, reg.completed));
+    try testing.expectEqualSlices(
+        u8,
+        &[_]u8{ 0xde, 0xad, 0xbe, 0xef },
+        fixture.fabric_bytes[0x10..0x14],
+    );
+    try testing.expectEqual(@as(u32, 4), recordAt(&fixture, 0).moved);
 }
 
 test "a transfer of nothing is refused and says why" {
     var fixture: Fixture = .{};
     var one = fixture.card();
 
-    put(&one, reg.host_low, Fixture.host_at);
-    put(&one, reg.local_low, Fixture.fabric_at);
-    put(&one, reg.length, 0);
-    put(&one, reg.control, control_start);
+    arm(&one);
+    push(&one, Fixture.host_at, Fixture.fabric_at, 0, false, 7);
 
-    // Done as well as failed: a driver waits for done and then reads the error, so an engine that
-    // left done clear here would leave it waiting forever.
-    try testing.expectEqual(status_done | status_failed, peek(&one, reg.status));
-    try testing.expectEqual(@backingInt(Failure.zero_length), peek(&one, reg.error_code));
+    // A refused descriptor gets a record with its code, and then the engine halts. A driver that
+    // read the ring and not the status would see the record and miss the halt.
+    const answer = recordAt(&fixture, 0);
+    try testing.expectEqual(Failure.zero_length, answer.code);
+    try testing.expectEqual(@as(u32, 7), answer.cookie);
+    try testing.expectEqual(status_halted, peek(&one, reg.status) & status_halted);
+    try testing.expectEqual(@as(u32, @backingInt(Failure.zero_length)), halt(&one));
+    try testing.expectEqual(cause_error, peek(&one, reg.irq_cause));
     try testing.expectEqual(@as(u64, 1), one.transfers);
+}
+
+test "a descriptor is refused by the first thing wrong with it" {
+    var fixture: Fixture = .{};
+    var one = fixture.card();
+
+    // An address that is not a multiple of four. The engine looks at this before anything else,
+    // so a descriptor that is wrong in two ways reports this one.
+    arm(&one);
+    push(&one, Fixture.host_at + 2, Fixture.fabric_at, 0, false, 1);
+    try testing.expectEqual(Failure.alignment, recordAt(&fixture, 0).code);
+
+    // A local address with a high word, which this fabric has nowhere to put.
+    arm(&one);
+    push(&one, Fixture.host_at, (@as(u64, 1) << 32) | Fixture.fabric_at, 4, false, 2);
+    try testing.expectEqual(Failure.local_range, recordAt(&fixture, 0).code);
+
+    // A host range that would cross the top of the address space.
+    arm(&one);
+    push(&one, 0xFFFF_FFFF_FFFF_FFFC, Fixture.fabric_at, 8, false, 3);
+    try testing.expectEqual(Failure.host_range, recordAt(&fixture, 0).code);
 }
 
 test "a transfer that runs off the fabric stops where it ran out" {
     var fixture: Fixture = .{};
     var one = fixture.card();
 
+    arm(&one);
     // The last word of the fabric, and two words asked for.
-    put(&one, reg.host_low, Fixture.host_at);
-    put(&one, reg.local_low, Fixture.fabric_at + fixture.fabric_bytes.len - 4);
-    put(&one, reg.length, 2);
-    put(&one, reg.control, control_start | control_to_host);
+    push(&one, Fixture.host_at, Fixture.fabric_at + fixture.fabric_bytes.len - 4, 8, true, 9);
 
-    try testing.expectEqual(@backingInt(Failure.fabric), peek(&one, reg.error_code));
-    // One word landed before it ran out, and the count says so rather than reading as the length
+    const answer = recordAt(&fixture, 0);
+    try testing.expectEqual(Failure.fabric, answer.code);
+    // One word landed before it ran out, and the record says so rather than reading as the length
     // that was asked for.
-    try testing.expectEqual(@as(u32, 1), peek(&one, reg.completed));
+    try testing.expectEqual(@as(u32, 4), answer.moved);
 }
 
 test "a transfer to memory the guest does not have is a completion that never came back" {
@@ -1368,50 +1693,153 @@ test "a transfer to memory the guest does not have is a completion that never ca
 
     // An address no region covers. The card cannot place the word, which on the wire is a
     // completion with a status rather than a fabric error.
-    put(&one, reg.host_low, 0x1000_0000);
-    put(&one, reg.local_low, Fixture.fabric_at);
-    put(&one, reg.length, 1);
-    put(&one, reg.control, control_start | control_to_host);
+    arm(&one);
+    push(&one, 0x1000_0000, Fixture.fabric_at, 4, true, 1);
 
-    try testing.expectEqual(@backingInt(Failure.completion_status), peek(&one, reg.error_code));
-    try testing.expectEqual(@as(u32, 0), peek(&one, reg.completed));
+    const answer = recordAt(&fixture, 0);
+    try testing.expectEqual(Failure.completion, answer.code);
+    try testing.expectEqual(@as(u32, 0), answer.moved);
 }
 
-test "a start clears what the transfer before it left" {
+test "a reset clears the halt a refused descriptor left" {
     var fixture: Fixture = .{};
     var one = fixture.card();
 
-    put(&one, reg.length, 0);
-    put(&one, reg.control, control_start);
-    try testing.expectEqual(@backingInt(Failure.zero_length), peek(&one, reg.error_code));
+    arm(&one);
+    push(&one, Fixture.host_at, Fixture.fabric_at, 0, false, 1);
+    try testing.expectEqual(status_halted, peek(&one, reg.status) & status_halted);
 
-    // The driver's own way of clearing, which starts nothing.
-    put(&one, reg.control, control_clear);
-    try testing.expectEqual(@as(u32, 0), peek(&one, reg.status));
-    try testing.expectEqual(@as(u32, 0), peek(&one, reg.error_code));
+    // A halted engine takes no descriptor, so this one waits in the queue and never runs.
+    push(&one, Fixture.host_at, Fixture.fabric_at, 4, true, 2);
     try testing.expectEqual(@as(u64, 1), one.transfers);
 
-    // And a start clears it too, so a driver reading a count after one is reading this transfer's.
-    put(&one, reg.host_low, Fixture.host_at);
-    put(&one, reg.local_low, Fixture.fabric_at);
-    put(&one, reg.length, 0);
-    put(&one, reg.control, control_start);
-    try testing.expectEqual(@as(u32, 0), peek(&one, reg.completed));
-    try testing.expectEqual(@as(u64, 2), one.transfers);
+    // What a driver's own recovery does: reset, arm the ring again, enable. The reset empties the
+    // queue, so the descriptor the halted engine would not take is gone rather than run late.
+    arm(&one);
+    try testing.expectEqual(@as(u32, 0), peek(&one, reg.status) & status_halted);
+    try testing.expectEqual(@as(u32, 0), halt(&one));
+    try testing.expectEqual(@as(u64, 1), one.transfers);
+    try testing.expectEqual(@as(u64, 2), one.resets);
 }
 
-test "the engine is never seen busy, because it answers inside the write" {
+test "the queue holds a descriptor the engine is not enabled for" {
     var fixture: Fixture = .{};
     var one = fixture.card();
 
-    put(&one, reg.host_low, Fixture.host_at);
-    put(&one, reg.local_low, Fixture.fabric_at);
-    put(&one, reg.length, 1);
-    put(&one, reg.control, control_start);
+    put(&one, reg.ring_low, Fixture.ring_at);
+    put(&one, reg.ring_log2, Fixture.ring_log2);
 
-    // A driver polls for done and would wait forever on a busy that never clears.
-    try testing.expectEqual(@as(u32, 0), peek(&one, reg.status) & status_busy);
-    try testing.expectEqual(status_done, peek(&one, reg.status) & status_done);
+    // Committed before the enable. The hardware queues it rather than dropping it, so the free
+    // count falls and the engine reads as busy with nothing run.
+    push(&one, Fixture.host_at, Fixture.fabric_at, 4, true, 1);
+    try testing.expectEqual(@as(u64, 0), one.transfers);
+    try testing.expectEqual(status_busy, peek(&one, reg.status) & status_busy);
+    try testing.expectEqual(state_load, engineState(&one));
+    try testing.expectEqual(@as(u32, queue_depth - 1), peek(&one, reg.status) >> status_free_shift);
+
+    // Two is the whole queue, and a third commit is lost with the overflow bit to say so.
+    push(&one, Fixture.host_at + 8, Fixture.fabric_at + 8, 4, true, 2);
+    push(&one, Fixture.host_at + 16, Fixture.fabric_at + 16, 4, true, 3);
+    try testing.expectEqual(status_overflow, peek(&one, reg.status) & status_overflow);
+
+    // The enable runs what the queue holds, in the order it was committed.
+    put(&one, reg.control, control_enable);
+    try testing.expectEqual(@as(u64, 2), one.transfers);
+    try testing.expectEqual(@as(u32, 1), recordAt(&fixture, 0).cookie);
+    try testing.expectEqual(@as(u32, 2), recordAt(&fixture, 1).cookie);
+    try testing.expectEqual(state_idle, engineState(&one));
+}
+
+test "a ring with no room stops the engine with the transfer already done" {
+    var fixture: Fixture = .{};
+    var one = fixture.card();
+
+    // Two slots, which hold one record: a tail that caught the head would read as a ring with
+    // nothing in it.
+    put(&one, reg.control, control_engine_reset);
+    put(&one, reg.ring_low, Fixture.ring_at);
+    put(&one, reg.ring_log2, 1);
+    put(&one, reg.control, control_enable);
+
+    push(&one, Fixture.host_at, Fixture.fabric_at, 4, true, 1);
+    try testing.expectEqual(@as(u32, 1), peek(&one, reg.ring_tail));
+
+    // The next descriptor moves its data and then waits, because its record has nowhere to go.
+    // The engine is waiting rather than failing, so nothing is halted.
+    push(&one, Fixture.host_at + 8, Fixture.fabric_at + 8, 4, true, 2);
+    try testing.expectEqual(@as(u32, 1), peek(&one, reg.ring_tail));
+    try testing.expectEqual(@as(u32, 0), peek(&one, reg.status) & status_halted);
+    try testing.expectEqual(state_record_wait, engineState(&one));
+
+    // The driver freeing the slot it has read lets the record land.
+    put(&one, reg.ring_head, 1);
+    try testing.expectEqual(@as(u32, 0), peek(&one, reg.ring_tail));
+    try testing.expectEqual(@as(u32, 2), recordAt(&fixture, 1).cookie);
+    try testing.expectEqual(state_idle, engineState(&one));
+}
+
+test "a ring the engine cannot write halts it with no record" {
+    var fixture: Fixture = .{};
+    var one = fixture.card();
+
+    // Enabled with no ring armed. A log of zero is not a ring, so the engine halts with that code
+    // and writes nothing: a driver that waited for the tail alone would wait for ever.
+    put(&one, reg.control, control_enable);
+    push(&one, Fixture.host_at, Fixture.fabric_at, 4, true, 1);
+
+    try testing.expectEqual(status_halted, peek(&one, reg.status) & status_halted);
+    try testing.expectEqual(@as(u32, @backingInt(Failure.cpl_ring)), halt(&one));
+    try testing.expectEqual(@as(u32, 0), peek(&one, reg.ring_tail));
+    try testing.expectEqual(@as(u32, 0), recordAt(&fixture, 0).cookie);
+}
+
+test "the push registers give back the descriptor a driver staged" {
+    var fixture: Fixture = .{};
+    var one = fixture.card();
+
+    put(&one, reg.push + 4 * desc.cookie, 0xabcd);
+    try testing.expectEqual(@as(u32, 0xabcd), peek(&one, reg.push + 4 * desc.cookie));
+    // The commit is not one of them, and a read of it answers zero.
+    try testing.expectEqual(@as(u32, 0), peek(&one, reg.push_commit));
+}
+
+test "the ring base keeps only the address the engine will write to" {
+    var fixture: Fixture = .{};
+    var one = fixture.card();
+
+    // The low four bits of the base are always zero. A driver reads the base back to tell a ring
+    // the engine took from one it dropped, so a model that gave back the address it was asked for
+    // would pass a driver that should have refused the card.
+    put(&one, reg.ring_low, Fixture.ring_at + 8);
+    try testing.expectEqual(@as(u32, Fixture.ring_at), peek(&one, reg.ring_low));
+}
+
+test "the option rom counters are built for a card wired to its bridge" {
+    var fixture: Fixture = .{};
+    var one = fixture.card();
+
+    // No wire, no counters, and caps says so rather than reading as a card whose firmware never
+    // looked at the rom.
+    try testing.expectEqual(@as(u32, 0), peek(&one, reg.caps) & caps_rom_status);
+    try testing.expectEqual(@as(u32, 0), peek(&one, reg.rom_status));
+
+    var served: u64 = 3;
+    one.rom_reads = &served;
+    try testing.expectEqual(caps_rom_status, peek(&one, reg.caps) & caps_rom_status);
+    // Every read the bridge served was answered inside the access, so the two halves count the
+    // same accesses.
+    try testing.expectEqual(@as(u32, 3 | 3 << 16), peek(&one, reg.rom_status));
+}
+
+test "the reset counters are not built, so a driver reads zeros" {
+    var fixture: Fixture = .{};
+    var one = fixture.card();
+
+    // No model can send a reset that reaches a phy. A driver reads zeros here as gateware built
+    // without the counters and goes on, which is why the caps bit stays clear.
+    try testing.expectEqual(@as(u32, 0), peek(&one, reg.caps) & caps_reset_status);
+    try testing.expectEqual(@as(u32, 0), peek(&one, reg.reset_counts));
+    try testing.expectEqual(@as(u32, 0), peek(&one, reg.phy_status));
 }
 
 test "a card with nothing to describe has no table at all" {
@@ -1474,10 +1902,8 @@ test "the window is fabric memory the guest reaches without the engine" {
     try testing.expectEqual(@as(u64, 0x1234_5678), handler.vtable.read(handler.ctx, window_region, 0x10, .word));
 
     // And the engine sees the same bytes, because there is one fabric and two ways to it.
-    put(&one, reg.host_low, Fixture.host_at);
-    put(&one, reg.local_low, Fixture.fabric_at + 0x10);
-    put(&one, reg.length, 1);
-    put(&one, reg.control, control_start | control_to_host);
+    arm(&one);
+    push(&one, Fixture.host_at, Fixture.fabric_at + 0x10, 4, true, 1);
     try testing.expectEqual(@as(u32, 0x1234_5678), std.mem.readInt(u32, fixture.host_bytes[0..4], .little));
 }
 
@@ -1529,12 +1955,9 @@ test "the table names the display block beside the window" {
 /// Read one word of the fabric the way a driver does: a transfer of one word into guest memory,
 /// then the word out of there. Eighteen of these is what enumerating a display costs.
 fn through(one: *Glacier, fixture: *Fixture, at: u64) u32 {
-    put(one, reg.host_low, Fixture.host_at);
-    put(one, reg.host_high, 0);
-    put(one, reg.local_low, @truncate(at));
-    put(one, reg.local_high, @truncate(at >> 32));
-    put(one, reg.length, 1);
-    put(one, reg.control, control_start | control_to_host);
+    push(one, Fixture.host_at, at, 4, true, 1);
+    // The driver frees the slot it has read, which is what keeps the ring from filling.
+    put(one, reg.ring_head, peek(one, reg.ring_tail));
     return std.mem.readInt(u32, fixture.host_bytes[0..4], .little);
 }
 
@@ -1545,6 +1968,7 @@ test "a driver finds the display through the engine, a word at a time" {
     one.aperture = .{ .at = Fixture.fabric_at, .len = 0x20 };
     one.display = prototype_display;
     one.display_at = block;
+    arm(&one);
 
     // The header first. A driver that reads another fourcc here has found no display block, and
     // one that reads another version refuses rather than guessing the layout.
@@ -1577,6 +2001,7 @@ test "the frame counter answers the frames the machine said began" {
     one.display = prototype_display;
     one.display_at = block;
     const display = block + displays_at;
+    arm(&one);
 
     // A card nobody is running answers zero, however long a guest waits on it.
     try testing.expectEqual(@as(u32, 0), through(&one, &fixture, display + 0x30));
@@ -1593,14 +2018,12 @@ test "the display registers are not memory, so nothing writes over the geometry"
     one.display_at = block;
 
     @memcpy(fixture.host_bytes[0..4], &[_]u8{ 0, 0, 0, 0 });
-    put(&one, reg.host_low, Fixture.host_at);
-    put(&one, reg.local_low, block + displays_at + 0x10);
-    put(&one, reg.length, 1);
-    put(&one, reg.control, control_start);
+    arm(&one);
+    push(&one, Fixture.host_at, block + displays_at + 0x10, 4, false, 1);
 
     // The transfer is taken, because the fabric answered it. The width still reads as the width.
-    try testing.expectEqual(@as(u32, 0), peek(&one, reg.error_code));
-    try testing.expectEqual(@as(u32, 1), peek(&one, reg.completed));
+    try testing.expectEqual(Failure.none, recordAt(&fixture, 0).code);
+    try testing.expectEqual(@as(u32, 4), recordAt(&fixture, 0).moved);
     try testing.expectEqual(@as(u32, 640), through(&one, &fixture, block + displays_at + 0x10));
 }
 
@@ -1667,32 +2090,25 @@ test "an address at the top of the address space is refused rather than wrapped"
     var fixture: Fixture = .{};
     var one = fixture.card();
 
-    // The guest chooses both addresses and the length. Memory refuses a word that runs off the
-    // end of the address space, so the transfer stops at the first one rather than carrying on
-    // into whatever a wrapped address would have found.
-    put(&one, reg.host_low, 0xFFFF_FFFC);
-    put(&one, reg.host_high, 0xFFFF_FFFF);
-    put(&one, reg.local_low, @truncate(Fixture.fabric_at));
-    put(&one, reg.length, 2);
-    put(&one, reg.control, control_start | control_to_host);
+    // The guest chooses both addresses and the length. A host range that would cross the top of
+    // the address space is refused before the engine moves anything, rather than wrapping into a
+    // low address that answers.
+    arm(&one);
+    push(&one, 0xFFFF_FFFF_FFFF_FFFC, Fixture.fabric_at, 8, true, 1);
 
-    try testing.expectEqual(@backingInt(Failure.completion_status), peek(&one, reg.error_code));
-    try testing.expectEqual(status_done | status_failed | status_to_host, peek(&one, reg.status));
-    try testing.expectEqual(@as(u32, 0), peek(&one, reg.completed));
+    try testing.expectEqual(Failure.host_range, recordAt(&fixture, 0).code);
+    try testing.expectEqual(@as(u32, 0), recordAt(&fixture, 0).moved);
 
     // And the fabric end, on a card whose memory starts at zero, which is the one a guest can
-    // reach. The room for a word is checked by subtracting from the length, because adding four
-    // to this offset wraps, passes a bounds test it should have failed, and reads a long way
-    // outside the card's memory.
+    // reach. The end of the range is checked against the width of the fabric's own addresses,
+    // because adding four to this offset wraps, passes a bounds test it should have failed, and
+    // reads a long way outside the card's memory.
     var low: Glacier = .{ .memory = &fixture.memory, .fabric = &fixture.fabric_bytes };
-    put(&low, reg.host_low, Fixture.host_at);
-    put(&low, reg.local_low, 0xFFFF_FFFC);
-    put(&low, reg.local_high, 0xFFFF_FFFF);
-    put(&low, reg.length, 1);
-    put(&low, reg.control, control_start | control_to_host);
+    arm(&low);
+    push(&low, Fixture.host_at, 0xFFFF_FFFC, 4, true, 2);
 
-    try testing.expectEqual(@backingInt(Failure.fabric), peek(&low, reg.error_code));
-    try testing.expectEqual(@as(u32, 0), peek(&low, reg.completed));
+    try testing.expectEqual(Failure.local_range, recordAt(&fixture, 0).code);
+    try testing.expectEqual(@as(u32, 0), recordAt(&fixture, 0).moved);
 }
 
 test "the card says how far a driver got with it" {
@@ -1702,6 +2118,7 @@ test "the card says how far a driver got with it" {
     one.aperture = .{ .at = Fixture.fabric_at, .len = 0x20_0000 };
     one.display = prototype_display;
     one.display_at = block;
+    arm(&one);
 
     // Nothing has been asked of it yet, so every one of these says nothing happened.
     try testing.expectEqual(@as(u64, 0), one.table_reads);
@@ -1719,10 +2136,7 @@ test "the card says how far a driver got with it" {
     var handler = one.regions();
     _ = through(&one, &fixture, block + displays_at + 0x08);
     try testing.expectEqual(@as(u64, 0), one.mode_selects);
-    put(&one, reg.host_low, Fixture.host_at);
-    put(&one, reg.local_low, @truncate(block + displays_at + 0x08));
-    put(&one, reg.length, 1);
-    put(&one, reg.control, control_start);
+    push(&one, Fixture.host_at, block + displays_at + 0x08, 4, false, 1);
     try testing.expectEqual(@as(u64, 1), one.mode_selects);
 
     // Pixels: bytes inside the frame buffer, and bytes in the aperture outside it. A mode small
@@ -1757,10 +2171,7 @@ test "the card says how far a driver got with it" {
 
     // The engine writing the same place is the driver painting, and counts on its own side.
     @memcpy(fixture.host_bytes[0..4], &[_]u8{ 1, 2, 3, 4 });
-    put(&one, reg.host_low, Fixture.host_at);
-    put(&one, reg.local_low, @truncate(small.framebuffer));
-    put(&one, reg.length, 1);
-    put(&one, reg.control, control_start);
+    push(&one, Fixture.host_at, small.framebuffer, 4, false, 2);
     try testing.expectEqual(@as(u64, 4), one.painted);
     try testing.expectEqual(@as(u64, 8), one.painted_through_window);
 }
@@ -1799,6 +2210,7 @@ test "a watcher is told what the card was asked to do, in order" {
     one.display = prototype_display;
     one.display_at = block;
     one.watching = notebook.watcher();
+    arm(&one);
 
     // One transfer, with where it went and how far it got.
     _ = through(&one, &fixture, block + 0x10);
@@ -1806,21 +2218,18 @@ test "a watcher is told what the card was asked to do, in order" {
     try testing.expectEqual(block + 0x10, notebook.last_local);
 
     // And a mode, which is the one thing in the block a driver writes.
-    put(&one, reg.host_low, Fixture.host_at);
-    put(&one, reg.local_low, @truncate(block + displays_at + 0x08));
-    put(&one, reg.length, 1);
-    put(&one, reg.control, control_start);
+    push(&one, Fixture.host_at, block + displays_at + 0x08, 4, false, 2);
     try testing.expectEqual(@as(usize, 1), notebook.modes);
 
     // A transfer that failed is still a transfer, and says how far it got before it did.
-    put(&one, reg.length, 0);
-    put(&one, reg.control, control_start);
+    push(&one, Fixture.host_at, block + displays_at + 0x08, 0, false, 3);
     try testing.expectEqual(@as(usize, 3), notebook.transfers);
 }
 
 test "a card nobody is watching tells nothing and works the same" {
     var fixture: Fixture = .{};
     var one = fixture.card();
+    arm(&one);
 
     // No watcher, which is how a guest runs when nobody asked for a trace.
     try testing.expectEqual(@as(?Watcher, null), one.watching);
@@ -1912,10 +2321,8 @@ test "a frame buffer painted through the bridge lands in the fabric the display 
     try testing.expectEqual(@as(u64, 0), host.refused);
 
     // The engine carries the same bytes out, which is the memory the display block scans.
-    put(&one, reg.host_low, Fixture.host_at);
-    put(&one, reg.local_low, Fixture.fabric_at);
-    put(&one, reg.length, 1);
-    put(&one, reg.control, control_start | control_to_host);
+    arm(&one);
+    push(&one, Fixture.host_at, Fixture.fabric_at, 4, true, 1);
     try testing.expectEqual(@as(u32, 0xffff_ffff), std.mem.readInt(u32, fixture.host_bytes[0..4], .little));
 
     // The same store with the card switched off reaches nothing: a guest that paints into an
@@ -1946,20 +2353,15 @@ test "the table names the memory a driver may hand out" {
 
     // The block itself answers through the engine, which is the only way a driver reaches it: it
     // sits past the window, so nothing painting a frame buffer can reach these words.
-    put(&one, reg.host_low, Fixture.host_at);
-    put(&one, reg.local_low, @truncate(one.pool_at));
-    put(&one, reg.length, 4);
-    put(&one, reg.control, control_start | control_to_host);
+    arm(&one);
+    push(&one, Fixture.host_at, one.pool_at, 16, true, 1);
     try testing.expectEqual(memory_kind, std.mem.readInt(u32, fixture.host_bytes[0x00..0x04], .little));
     try testing.expectEqual(memory_version, std.mem.readInt(u32, fixture.host_bytes[0x04..0x08], .little));
     try testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, fixture.host_bytes[0x08..0x0c], .little));
     try testing.expectEqual(@as(u32, range_stride), std.mem.readInt(u32, fixture.host_bytes[0x0c..0x10], .little));
 
     // The one range: where it is, how much of it there is, and that a driver may have it.
-    put(&one, reg.host_low, Fixture.host_at + 0x10);
-    put(&one, reg.local_low, @truncate(one.pool_at + ranges_at));
-    put(&one, reg.length, 3);
-    put(&one, reg.control, control_start | control_to_host);
+    push(&one, Fixture.host_at + 0x10, one.pool_at + ranges_at, 12, true, 2);
     try testing.expectEqual(@as(u32, @truncate(prototype_pool.at)), std.mem.readInt(u32, fixture.host_bytes[0x10..0x14], .little));
     try testing.expectEqual(@as(u32, @truncate(prototype_pool.len)), std.mem.readInt(u32, fixture.host_bytes[0x14..0x18], .little));
     try testing.expectEqual(range_usable, std.mem.readInt(u32, fixture.host_bytes[0x18..0x1c], .little));
@@ -1992,30 +2394,22 @@ test "the table names the core, and a host drives it over the engine" {
 
     // The window answers the engine and nothing else, because the board puts it a long way from
     // the aperture. A driver reads the name first, as it does with every other block.
-    put(&one, reg.host_low, Fixture.host_at);
-    put(&one, reg.local_low, core_window_at);
-    put(&one, reg.length, 1);
-    put(&one, reg.control, control_start | control_to_host);
+    arm(&one);
+    push(&one, Fixture.host_at, core_window_at, 4, true, 2);
     try testing.expectEqual(Core.kind, std.mem.readInt(u32, fixture.host_bytes[0..4], .little));
 
     // The sequence a host uses: the program into the aperture, then the launch registers, then run
     // and the strobe in one write.
     std.mem.writeInt(u32, fixture.host_bytes[0..4], 0x0010_0073, .little);
-    put(&one, reg.host_low, Fixture.host_at);
-    put(&one, reg.local_low, core_window_at + Core.program_at);
-    put(&one, reg.length, 1);
-    put(&one, reg.control, control_start);
+    push(&one, Fixture.host_at, core_window_at + Core.program_at, 4, false, 3);
     try testing.expectEqual(@as(u32, 0x0010_0073), words[0]);
 
     std.mem.writeInt(u32, fixture.host_bytes[0..4], Core.control_run | Core.control_launch, .little);
-    put(&one, reg.local_low, core_window_at + Core.reg.control);
-    put(&one, reg.control, control_start);
+    push(&one, Fixture.host_at, core_window_at + Core.reg.control, 4, false, 4);
     try testing.expectEqual(@as(u64, 1), one.core.?.launches);
 
     // And the status it leaves: running, a warp issued, and nothing of it still live.
-    put(&one, reg.host_low, Fixture.host_at + 0x10);
-    put(&one, reg.local_low, core_window_at + Core.reg.status);
-    put(&one, reg.control, control_start | control_to_host);
+    push(&one, Fixture.host_at + 0x10, core_window_at + Core.reg.status, 4, true, 5);
     const status = std.mem.readInt(u32, fixture.host_bytes[0x10..0x14], .little);
     try testing.expectEqual(Core.status_run | Core.status_issued | Core.status_idle, status);
 
@@ -2024,6 +2418,31 @@ test "the table names the core, and a host drives it over the engine" {
     try testing.expectEqual(@as(u64, 0), one.painted);
 }
 
+test "the kc705 board is the card the demo runs on" {
+    var fixture: Fixture = .{};
+    _ = fixture.card();
+    const shape = Build.kc705;
+    try shape.check();
+
+    // Thirty two megabytes of window, and no display: the picture comes through the window rather
+    // than from a block on the card, so a driver finds no display and the table names none.
+    try testing.expectEqual(@as(u64, 0x8000_0000), shape.window.at);
+    try testing.expectEqual(@as(u64, 32 * 1024 * 1024), shape.window.len);
+    try testing.expectEqual(@as(?Display, null), shape.display);
+    try testing.expectEqual(@as(u64, 32 * 1024 * 1024), shape.pool.?.len);
+
+    // Sixteen warps of eight kilobytes each, which is what the board carves off the top of its
+    // memory for them.
+    try testing.expectEqual(@as(usize, 16 * 8192), shape.scratchBytes());
+
+    // The link. This board trains at the second generation through a GTX, where the AX7203 trains
+    // at the first, so the card reports the board's and not one of its own.
+    try testing.expectEqual(gen2, shape.speed);
+    try testing.expectEqual(gen1, Build.ax7203.speed);
+
+    var card = shape.card(.{ .memory = &fixture.memory, .fabric = &.{} });
+    try testing.expectEqual(gen2, card.function(.{ .device = 1 }).capabilities.express.?.speed);
+}
 test "the prototype shape is the card this runner always had" {
     const shape = Build.prototype;
     try shape.check();
@@ -2034,7 +2453,7 @@ test "the prototype shape is the card this runner always had" {
     try testing.expectEqual(@as(u64, prototype_display_at), shape.displayAt());
     try testing.expectEqual(@as(u64, prototype_pool_at), shape.poolAt());
     try testing.expectEqual(@as(usize, Core.max_program_words), shape.programWords());
-    try testing.expectEqual(@as(usize, 16 * 2048), shape.scratchBytes());
+    try testing.expectEqual(@as(usize, 16 * 8192), shape.scratchBytes());
 
     // And the board, which is the card the gateware is built for. Both are cards someone could
     // build, which is the whole of what `check` answers.
@@ -2117,7 +2536,7 @@ test "a card is placed where its shape says, and nothing else places it" {
     const shape = try Build.parse("board=chenega-v1-ax7203,windowsize=16K,res=64x32");
     var fabric: [0x4000 + Build.blocks_size]u8 = @splat(0);
     var program: [Core.max_program_words]u32 = @splat(0);
-    var scratch: [16 * 2048]u8 = @splat(0);
+    var scratch: [16 * 8192]u8 = @splat(0);
 
     // What a runner allocates comes from the shape, so these three are what it would have asked
     // for and not what this test chose.

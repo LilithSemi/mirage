@@ -52,7 +52,7 @@ pub const usage =
     \\                          [,core=<profile>|none][,core-at=<addr>][,perf=no]
     \\                          [,warps=<n>][,lanes=<n>][,width=<n>][,scratch=<bytes>]
     \\                          [,screendump=<dir>][,screendump-ms=<n>]
-    \\                        boards: prototype, chenega-v1-ax7203
+    \\                        boards: prototype, chenega-v1-ax7203, chenega-v1-kc705
     \\                        cores: gc1.n, gc1.mi, gc1.s, gc1.f, gc1.ma
     \\                        a size takes K, M or G, and an address takes 0x
     \\  --machine <name>      the machine to run, as `name,setting=value`

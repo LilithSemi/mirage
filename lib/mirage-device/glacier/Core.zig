@@ -167,8 +167,9 @@ pub const Shape = struct {
     /// Lanes one vector instruction covers.
     width: u8,
     /// Bytes of private scratch each warp owns. A kernel reads the size rather than assuming it,
-    /// so it is not part of the kernel ABI.
-    scratch_per_warp: u32 = 2048,
+    /// so it is not part of the kernel ABI. Every board carves the resident warp count times
+    /// eight kilobytes off the top of its largest memory, which is where this number comes from.
+    scratch_per_warp: u32 = 8192,
     perf: bool = true,
 };
 
