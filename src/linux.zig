@@ -1111,10 +1111,11 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []cons
             try say.print("glacier: {d} accesses named fabric the card does not have\n", .{gpu.strayed});
         }
         // A kernel this host could not compile reads to a guest like a kernel that faulted, so the
-        // difference is said here. The vector set and the float set are what reach it today.
+        // difference is said here, with the word that stopped it: a count alone sends whoever
+        // reads it hunting through hundreds of words for the one that is not ours.
         if (runner) |each| {
             if (each.refused != 0) {
-                try say.print("glacier: {d} kernels used words this host cannot run\n", .{each.refused});
+                try say.print("glacier: {d} kernels used words this host cannot run, first 0x{x:0>8} at word {d}\n", .{ each.refused, each.refused_word, each.refused_at });
             }
         }
     }

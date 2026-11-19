@@ -58,6 +58,11 @@ io: std.Io = undefined,
 /// belongs to whoever is running this program.
 compiled: u64 = 0,
 refused: u64 = 0,
+/// The first word of a refused kernel that nothing decodes, and where it sits. A count alone
+/// sends whoever reads it hunting through a kernel of hundreds of words, so the model says which
+/// word it was: the same question took an afternoon once.
+refused_word: u32 = 0,
+refused_at: u32 = 0,
 
 /// What a warp reports where its words are words this cannot run.
 ///
@@ -259,6 +264,18 @@ fn flush(ctx: *anyopaque) void {
 
 /// The compiled region a warp at this program counter runs, compiling it where this is the first
 /// warp to reach it.
+/// Name the first word of a program that nothing decodes, for a kernel that was refused. The
+/// lift says a region cannot be compiled without saying which word stopped it, so this walks the
+/// words the same way and keeps the first one that is not a word of this core.
+fn blame(self: *Jit, program: []const u32) void {
+    for (program, 0..) |word, at| {
+        _ = decode.one(word) catch {
+            self.refused_word = word;
+            self.refused_at = @intCast(at);
+            return;
+        };
+    }
+}
 fn regionFor(self: *Jit, pc: u32, program: []const u32) !Run {
     self.lock.lockUncancelable(self.io);
     defer self.lock.unlock(self.io);
@@ -272,6 +289,7 @@ fn regionFor(self: *Jit, pc: u32, program: []const u32) !Run {
 
     lift.region(self.allocator, &func, program, pc) catch {
         self.refused += 1;
+        self.blame(program);
         return error.Refused;
     };
     if (self.tuned) _ = opt.optimize(self.allocator, &func) catch false;
@@ -554,38 +572,181 @@ test "every launch argument reaches the kernel that was launched with it" {
     }
 }
 
-test "a kernel that needs the float lanes is refused, and says so" {
+/// One float lane word. The target library has no encoder for the vector set, so the forms these
+/// tests need are written here: `funct6` and the lane registers, unmasked.
+fn opfvv(funct6: u32, vd: u32, vs2: u32, vs1: u32) u32 {
+    return (funct6 << 26) | (1 << 25) | (vs2 << 20) | (vs1 << 15) | (1 << 12) | (vd << 7) | 0x57;
+}
+
+fn vle32(vd: u32, rs1: u32) u32 {
+    return 0x0200_0007 | (rs1 << 15) | (6 << 12) | (vd << 7);
+}
+
+fn vse32(vs3: u32, rs1: u32) u32 {
+    return 0x0200_0027 | (rs1 << 15) | (6 << 12) | (vs3 << 7);
+}
+
+/// How many lanes a mask holds, into a scalar register.
+fn vcpop(rd: u32, vs2: u32) u32 {
+    return (0x10 << 26) | (1 << 25) | (vs2 << 20) | (16 << 15) | (2 << 12) | (rd << 7) | 0x57;
+}
+
+/// A float whose low twelve bits are zero, which every value these tests use is, so one word
+/// loads it.
+fn float(reg: anytype, value: f32) u32 {
+    const bits: u32 = @bitCast(value);
+    std.debug.assert(bits & 0xfff == 0);
+    return rv.lui(reg, @intCast(bits >> 12));
+}
+
+test "a kernel turns its pixel numbers into the floats an edge test needs" {
     var fixture: Fixture = .{ .gpa = std.testing.allocator };
     try fixture.open();
     defer fixture.close();
 
     // The convert a rasteriser kernel starts every edge function with: a widening convert of a
-    // signed integer to a float, selector eleven of the float unary group. Nothing lifts the
-    // float lanes yet, so this is what a kernel built around them meets today.
-    const vle32_v1_x1: u32 = 0x0200_e087;
-    const vfwcvt_f_x_v2_v1: u32 = 0x4a15_9157;
-    const vse32_v2_x3: u32 = 0x0201_e127;
-
+    // signed integer to a float, selector eleven of the float unary group.
     fixture.load(&.{
         rv.lui(.x1, windowHigh()),
         rv.addi(.x2, .x0, 1),
         rv.sw(.x2, .x1, 0),
+        rv.addi(.x2, .x0, 2),
+        rv.sw(.x2, .x1, 4),
+        rv.addi(.x2, .x0, 64),
+        rv.sw(.x2, .x1, 8),
+        rv.addi(.x2, .x0, -5),
+        rv.sw(.x2, .x1, 12),
         rv.addi(.x3, .x1, 64),
-        vle32_v1_x1,
-        vfwcvt_f_x_v2_v1,
-        vse32_v2_x3,
+        vle32(1, 1),
+        opfvv(0x12, 2, 1, 0b01011),
+        vse32(2, 3),
         encode.ebreak,
     });
     fixture.launch(0);
     try fixture.settle();
 
-    // Refused rather than run part way, counted, and the warp carries a code of its own. A model
-    // that stepped over the words it does not know would leave the destination register holding
-    // whatever was there before, which is a kernel that writes a picture nobody can explain.
-    try std.testing.expectEqual(@as(u64, 1), fixture.jit.refused);
-    try std.testing.expectEqual(refused_code, fixture.core().read(Core.reg.fault));
-    try std.testing.expect(fixture.core().read(Core.reg.status) & Core.status_fault != 0);
-    try std.testing.expectEqual(@as(u32, 0), fixture.word(16));
+    try std.testing.expectEqual(@as(u64, 0), fixture.jit.refused);
+    const want = [_]f32{ 1.0, 2.0, 64.0, -5.0 };
+    for (0..fixture.card.core.?.shape.lanes) |lane| {
+        try std.testing.expectEqual(@as(u32, @bitCast(want[lane])), fixture.word(16 + lane));
+    }
+}
+
+test "the float lanes add, subtract, multiply and divide" {
+    var fixture: Fixture = .{ .gpa = std.testing.allocator };
+    try fixture.open();
+    defer fixture.close();
+
+    fixture.load(&.{
+        rv.lui(.x1, windowHigh()),
+        float(.x5, 1.5),
+        rv.sw(.x5, .x1, 0),
+        float(.x5, 3.0),
+        rv.sw(.x5, .x1, 4),
+        float(.x5, 8.0),
+        rv.sw(.x5, .x1, 8),
+        float(.x5, 7.0),
+        rv.sw(.x5, .x1, 12),
+        float(.x5, 0.5),
+        rv.sw(.x5, .x1, 16),
+        float(.x5, 1.0),
+        rv.sw(.x5, .x1, 20),
+        float(.x5, 4.0),
+        rv.sw(.x5, .x1, 24),
+        float(.x5, 2.0),
+        rv.sw(.x5, .x1, 28),
+
+        rv.addi(.x2, .x1, 16),
+        vle32(1, 1),
+        vle32(2, 2),
+
+        // Each answer goes a block further up the window. A subtract and a divide take the lane
+        // named first as the left side, which is the order a kernel is compiled for.
+        rv.addi(.x3, .x1, 64),
+        opfvv(0x00, 3, 1, 2),
+        vse32(3, 3),
+        rv.addi(.x3, .x1, 80),
+        opfvv(0x02, 4, 1, 2),
+        vse32(4, 3),
+        rv.addi(.x3, .x1, 96),
+        opfvv(0x24, 5, 1, 2),
+        vse32(5, 3),
+        rv.addi(.x3, .x1, 112),
+        opfvv(0x20, 6, 1, 2),
+        vse32(6, 3),
+        encode.ebreak,
+    });
+    fixture.launch(0);
+    try fixture.settle();
+
+    try std.testing.expectEqual(@as(u64, 0), fixture.jit.refused);
+    const want = [_][4]f32{
+        .{ 2.0, 4.0, 12.0, 9.0 },
+        .{ 1.0, 2.0, 4.0, 5.0 },
+        .{ 0.75, 3.0, 32.0, 14.0 },
+        .{ 3.0, 3.0, 2.0, 3.5 },
+    };
+    for (want, 0..) |each, block| {
+        for (0..fixture.card.core.?.shape.lanes) |lane| {
+            try std.testing.expectEqual(
+                @as(u32, @bitCast(each[lane])),
+                fixture.word(16 + block * 4 + lane),
+            );
+        }
+    }
+}
+
+test "a float compare writes a mask, and a NaN is in no relation at all" {
+    var fixture: Fixture = .{ .gpa = std.testing.allocator };
+    try fixture.open();
+    defer fixture.close();
+
+    // Lane two holds a NaN on both sides, so an ordered compare answers false for it however the
+    // other lanes come out, its own equality included.
+    const nan: f32 = @bitCast(@as(u32, 0x7fc0_0000));
+    fixture.load(&.{
+        rv.lui(.x1, windowHigh()),
+        float(.x5, 1.0),
+        rv.sw(.x5, .x1, 0),
+        float(.x5, 2.0),
+        rv.sw(.x5, .x1, 4),
+        float(.x5, nan),
+        rv.sw(.x5, .x1, 8),
+        float(.x5, 4.0),
+        rv.sw(.x5, .x1, 12),
+        float(.x5, 2.0),
+        rv.sw(.x5, .x1, 16),
+        float(.x5, 2.0),
+        rv.sw(.x5, .x1, 20),
+        float(.x5, nan),
+        rv.sw(.x5, .x1, 24),
+        float(.x5, 2.0),
+        rv.sw(.x5, .x1, 28),
+
+        rv.addi(.x2, .x1, 16),
+        vle32(1, 1),
+        vle32(2, 2),
+
+        opfvv(0x1b, 0, 1, 2),
+        vcpop(6, 0),
+        rv.sw(.x6, .x1, 64),
+        opfvv(0x19, 0, 1, 2),
+        vcpop(6, 0),
+        rv.sw(.x6, .x1, 68),
+        opfvv(0x18, 0, 1, 2),
+        vcpop(6, 0),
+        rv.sw(.x6, .x1, 72),
+        encode.ebreak,
+    });
+    fixture.launch(0);
+    try fixture.settle();
+
+    try std.testing.expectEqual(@as(u64, 0), fixture.jit.refused);
+    // Less than: only the first lane. Less or equal: the first two. Equal: the second alone,
+    // because the NaN lane is not even equal to itself.
+    try std.testing.expectEqual(@as(u32, 1), fixture.word(16));
+    try std.testing.expectEqual(@as(u32, 2), fixture.word(17));
+    try std.testing.expectEqual(@as(u32, 1), fixture.word(18));
 }
 test "a vector load and store carry one word for every lane" {
     var fixture: Fixture = .{ .gpa = std.testing.allocator };
