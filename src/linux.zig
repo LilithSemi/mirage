@@ -758,9 +758,12 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []cons
 
     // The fabric and the scratch are aligned to a word, because an atomic a kernel does against
     // either reads and writes a whole word at once, which a host cannot do through a pointer it
-    // holds unaligned. A run with no card asks for nothing and frees nothing.
-    const fabric = try gpa.alignedAlloc(u8, .fromByteUnits(4), if (wanted != null)
-        @intCast(shape.fabricSize())
+    // holds unaligned. The fabric takes a whole host page instead, so the guest can be given it as
+    // memory rather than as a region that traps: a renderer paints an aperture with pair stores and
+    // post indexed stores, which carry no syndrome, and a hypervisor can neither serve nor decode
+    // those. A run with no card asks for nothing and frees nothing.
+    const fabric = try gpa.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_max), if (wanted != null)
+        @intCast(std.mem.alignForward(u64, shape.fabricSize(), std.heap.pageSize()))
     else
         0);
     defer gpa.free(fabric);
@@ -1048,6 +1051,12 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []cons
             break :stopped core.Launch.Reason.stopped;
         }
         try say.print("the guest stopped badly: {t}, kvm said {?}\n", .{ err, machine.fault });
+        if (machine.undecodable) |what| {
+            // The address names the region. A guest paints an aperture with instructions that
+            // leave no syndrome, so a region it reaches this way has to be memory, not one that
+            // traps.
+            try say.print("the guest reached 0x{x} with an instruction the kernel could not read, syndrome 0x{x}\n", .{ what.at, what.syndrome });
+        }
         // Every other CPU stops here too. A fault is not a reason to return while another CPU is
         // still inside the hypervisor holding pointers into this frame.
         stopOthers(threads[0..started], slots[0..started], &end);

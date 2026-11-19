@@ -52,7 +52,7 @@ const psci_feature = 2;
 const exit = shared.exit;
 const event = shared.event;
 
-pub const Error = error{ HypervisorFault, NoSuchRegister } || ioctl.Error || std.posix.MMapError;
+pub const Error = error{ HypervisorFault, UndecodableAccess, NoSuchRegister } || ioctl.Error || std.posix.MMapError;
 
 pub const VcpuInit = extern struct {
     target: u32,
@@ -105,6 +105,9 @@ fn registerId(reg: Backend.Register) Error!u64 {
 fd: std.posix.fd_t,
 mapping: []align(std.heap.page_size_min) u8,
 state: *Run,
+/// Where the guest was reaching when the kernel could not say what its instruction was doing.
+/// Kept so a runner can name the address rather than report a bare fault.
+undecodable: ?Run.ArmNisv = null,
 
 pub fn create(vm: *Vm, index: u32) Error!Vcpu {
     const raw = try ioctl.call(vm.fd, comptime ioctl.request(.none, void, nr.create_vcpu), index);
@@ -196,6 +199,13 @@ fn decode(self: *Vcpu) Error!Backend.Exit {
             var value: u64 = 0;
             @memcpy(std.mem.asBytes(&value)[0..mmio.len], mmio.data[0..mmio.len]);
             break :blk .{ .mmio_write = .{ .gpa = mmio.phys_addr, .size = size, .value = value } };
+        },
+        // An access the kernel could not decode. KVM hands it over rather than refusing the run,
+        // which is the only way a VMM learns the address. Nothing here can serve it, because the
+        // instruction is unknown: an aperture a guest paints has to be memory instead.
+        exit.arm_nisv => blk: {
+            self.undecodable = self.state.data.arm_nisv;
+            break :blk Error.UndecodableAccess;
         },
         exit.shutdown => .shutdown,
         exit.system_event => switch (self.state.data.system_event.type) {

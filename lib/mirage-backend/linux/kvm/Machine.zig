@@ -34,6 +34,8 @@ count: u32 = 0,
 gpa: std.mem.Allocator,
 /// What KVM actually said, behind the last `HypervisorFault`.
 fault: ?anyerror = null,
+/// An access the kernel could not decode, with the address the guest named.
+undecodable: ?struct { at: u64, syndrome: u64 } = null,
 
 fn init(gpa: std.mem.Allocator, cpus: u32, vm: Vm) Error!Machine {
     std.debug.assert(cpus > 0);
@@ -114,6 +116,15 @@ fn cast(ctx: *anyopaque) *Machine {
 }
 
 fn record(self: *Machine, err: anyerror) Backend.Error {
+    if (err == error.UndecodableAccess) {
+        // Where the guest was reaching, so a runner can say which region needs to be memory.
+        for (self.vcpus[0..self.count]) |*each| {
+            if (each.undecodable) |what| {
+                self.undecodable = .{ .at = what.fault_ipa, .syndrome = what.esr_iss };
+                break;
+            }
+        }
+    }
     if (err == error.NoSuchRegister) return Backend.Error.NoSuchRegister;
     self.fault = err;
     return Backend.Error.HypervisorFault;

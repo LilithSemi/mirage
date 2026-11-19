@@ -11,6 +11,10 @@ pub const exit = struct {
     pub const mmio = 6;
     pub const shutdown = 8;
     pub const system_event = 24;
+    /// A data abort on an address no memory holds, where the instruction left no syndrome to say
+    /// what it was doing. A pair store, a post indexed store and anything NEON does this, so a
+    /// guest painting an aperture arrives here rather than at `mmio`.
+    pub const arm_nisv = 28;
 };
 
 /// `KVM_SYSTEM_EVENT_*`.
@@ -54,10 +58,18 @@ pub const Run = extern struct {
         data: [16]u64,
     };
 
+
+    /// What the kernel can say about an access it could not decode: the syndrome bits it did get,
+    /// and the address the guest was reaching for.
+    pub const ArmNisv = extern struct {
+        esr_iss: u64,
+        fault_ipa: u64,
+    };
     pub const Data = extern union {
         mmio: Mmio,
         io: Io,
         system_event: SystemEvent,
+        arm_nisv: ArmNisv,
     };
 
     comptime {

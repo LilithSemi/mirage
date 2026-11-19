@@ -30,6 +30,7 @@ const nr = struct {
     const create_guest_memfd = 0xd4;
     const set_user_memory_region2 = 0x49;
     const memory_encrypt_op = 0xba;
+    const enable_cap = 0xa3;
 };
 
 const sev_cmd_id = struct {
@@ -144,9 +145,37 @@ pub fn createWithType(vm_type: u64) Error!Vm {
         if (vm_type == 0) try installIrqchip(vm_fd);
     }
 
+    allowUndecodable(vm_fd);
+
     return .{ .kvm = kvm, .fd = vm_fd, .sev_es = vm_type == 3 };
 }
 
+
+/// `struct kvm_enable_cap`.
+const EnableCap = extern struct {
+    cap: u32,
+    flags: u32,
+    args: [4]u64,
+    pad: [64]u8,
+};
+
+/// `KVM_CAP_ARM_NISV_TO_USER`.
+const cap_nisv_to_user = 177;
+
+/// Ask the kernel to hand over an access it cannot decode rather than refuse the run.
+///
+/// Without this a data abort with no instruction syndrome ends the guest: KVM_RUN answers ENOSYS
+/// and nothing says which address the guest was reaching for. A pair store or a post indexed store
+/// against a region that traps does exactly that, which is what a renderer painting an aperture
+/// emits. With it the VMM at least learns the address, and a run that gives the guest memory there
+/// never comes back here at all.
+fn allowUndecodable(vm_fd: std.posix.fd_t) void {
+    if (comptime builtin.cpu.arch != .aarch64) return;
+    const request: EnableCap = .{ .cap = cap_nisv_to_user, .flags = 0, .args = @splat(0), .pad = @splat(0) };
+    // A kernel that does not know the capability keeps its old behaviour, which is the one this
+    // code handled before, so there is nothing to report.
+    _ = ioctl.call(vm_fd, comptime ioctl.request(.write, EnableCap, nr.enable_cap), @intFromPtr(&request)) catch {};
+}
 /// Build the in-kernel PIC, IOAPIC, and PIT. x86 only, and before any vcpu exists.
 fn installIrqchip(vm_fd: std.posix.fd_t) Error!void {
     _ = try ioctl.call(vm_fd, comptime ioctl.request(.none, void, nr.create_irqchip), 0);
@@ -309,6 +338,46 @@ pub fn deinit(self: *Vm) void {
     self.* = undefined;
 }
 
+
+/// Give the guest memory the VMM already holds, at `gpa`.
+///
+/// A device with an aperture wants this: a guest paints a frame buffer with whatever instruction
+/// its renderer feels like, and half of those carry no syndrome a hypervisor can decode, so a
+/// trapped aperture either dies or needs an instruction decoder. Memory needs neither, and the
+/// device threads read the same bytes the guest wrote with no copy between them.
+///
+/// The memory stays the caller's to free. KVM measures a slot in host pages, so the address and
+/// the length are refused here when they are not.
+pub fn addMemoryHeld(self: *Vm, gpa: u64, held: []u8) Error!GuestMemory.Region {
+    if (self.slots >= max_slots) return Error.TooManySlots;
+
+    const page = std.heap.pageSize();
+    if (gpa % page != 0 or held.len % page != 0 or held.len == 0) return Error.Misaligned;
+    if (@intFromPtr(held.ptr) % page != 0) return Error.Misaligned;
+
+    const request: ioctl.UserspaceMemoryRegion2 = .{
+        .slot = self.slots,
+        .flags = 0,
+        .guest_phys_addr = gpa,
+        .memory_size = held.len,
+        .userspace_addr = @intFromPtr(held.ptr),
+        .guest_memfd_offset = 0,
+        .guest_memfd = 0,
+        .pad1 = 0,
+        .pad2 = @splat(0),
+    };
+
+    _ = try ioctl.call(
+        self.fd,
+        comptime ioctl.request(.write, ioctl.UserspaceMemoryRegion2, nr.set_user_memory_region2),
+        @intFromPtr(&request),
+    );
+
+    // Nothing to own: the caller allocated it and the caller frees it.
+    self.owned[self.slots] = .{};
+    self.slots += 1;
+    return .{ .gpa = gpa, .len = held.len, .backing = .{ .shared = held } };
+}
 pub fn addMemory(self: *Vm, gpa: u64, len: u64, kind: Kind) Error!GuestMemory.Region {
     if (self.slots >= max_slots) return Error.TooManySlots;
 
