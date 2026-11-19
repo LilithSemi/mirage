@@ -44,7 +44,7 @@ pub const usage =
     \\  --pci yes             give the guest a pci host bridge
     \\  --device <spec>       add a device, as `name,setting=value`
     \\                        glacier-pci[,board=<name>][,romfile=<path>]
-    \\                          [,window=<addr>][,windowsize=<size>][,wide]
+    \\                          [,window=<addr>][,windowsize=<size>][,wide][,dram=<size>]
     \\                          [,deaf-memory]
     \\                          [,res=<width>x<height>|none][,fb=<addr>][,pitch=<bytes>]
     \\                          [,format=xr24|ar24][,out=hdmi|dvi|rgb][,edid][,hotplug]

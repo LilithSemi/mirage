@@ -35,6 +35,8 @@ fabric_at: u32,
 /// The core's private scratch, one slice per warp in the order the warps are numbered, and the
 /// address the first of them is reported at.
 scratch: []u8,
+shared: []u8 = &.{},
+shared_at: u32 = 0,
 scratch_at: u32,
 /// The state of every warp. An engine owns this rather than the caller, because the compiled code
 /// reads the shape of it and only this side knows that shape.
@@ -122,6 +124,10 @@ pub const Parts = struct {
     scratch_at: u64,
     /// Resident warps, which is how much state there is to hold.
     warps: u8,
+    /// The board's workgroup memory, and where it answers. Every warp of the core reaches the
+    /// same bytes, so a kernel reads the one address from the core rather than its own slice.
+    shared: []u8 = &.{},
+    shared_at: u64 = 0,
     /// Lanes the card's datapath holds. The lift is given it so the loop over lanes becomes
     /// straight line code rather than four turns through memory, which is most of what a kernel
     /// of vector words costs.
@@ -149,6 +155,8 @@ pub fn init(allocator: std.mem.Allocator, parts: Parts) Error!Jit {
         .fabric_at = @intCast(parts.fabric_at),
         .scratch = parts.scratch,
         .scratch_at = @intCast(parts.scratch_at),
+        .shared = parts.shared,
+        .shared_at = @intCast(parts.shared_at),
         .lanes = parts.lanes,
         .room = try allocator.alignedAlloc(u8, .of(State), @as(usize, parts.warps) * @sizeOf(State)),
     };
@@ -210,6 +218,8 @@ fn begin(ctx: *anyopaque, state: []u8, which: u8, from: Core.Launch, shape: Core
             .lane_mask = from.lanes,
             .fabric = self.fabric.ptr,
             .fabric_at = self.fabric_at,
+            .shared_at = self.shared_at,
+            .shared_size = @intCast(self.shared.len),
             .fabric_size = @intCast(self.fabric.len),
             .away = answer,
             .away_ctx = one,

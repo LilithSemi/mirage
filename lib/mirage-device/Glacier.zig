@@ -47,22 +47,22 @@ pub const window_region = 2;
 pub const prototype_window_at = 0x8000_0000;
 pub const prototype_window_size = 0x20_0000;
 
-/// The prototype mode, and where the block that reports it sits: past the window, so a guest
-/// painting its frame buffer cannot write over the registers that describe it.
-pub const prototype_display_at = prototype_window_at + prototype_window_size;
+/// The prototype mode, and where the block that reports it sits. Every board puts the two blocks
+/// at the same low addresses, so the prototype names the same ones rather than placing its own.
+pub const prototype_display_at = display_block_at;
 
-/// Where the block that reports allocatable memory sits, past the display block, and the pool it
+/// Where the block that reports allocatable memory sits, and the pool it
 /// reports: the fabric above the prototype frame buffer, which needs 0x12c000 of the window. A
 /// driver builds its allocator over this, so a pool that overlapped the frame buffer would hand
 /// out memory something else is already painting.
-pub const prototype_pool_at = prototype_display_at + 0x1000;
+pub const prototype_pool_at = memory_block_at;
 pub const prototype_pool: Pool = .{
     .at = prototype_window_at + 0x14_0000,
     .len = prototype_window_size - 0x14_0000,
 };
 
-/// The window, and a page each for the two register blocks past it.
-pub const prototype_fabric_size = prototype_window_size + 0x2000;
+/// The card has only what the window shows, because this build carries no dram behind it.
+pub const prototype_fabric_size = prototype_window_size;
 
 /// Where a core window sits. Every board puts it here, and the card keeps nothing in the fabric
 /// behind it, so a window this far from the rest needs no memory to answer with.
@@ -71,6 +71,11 @@ pub const core_window_at = 0x1001_0000;
 /// Where the fabric serves its own copy of the device table. Every generated tree puts it here,
 /// and a reader that cannot reach the copy the link holds has only this address.
 pub const fabric_table_at = 0x1000_1000;
+
+/// The display registers and the memory registers, as the generator places them: low peripherals
+/// beside the table rather than blocks above the window.
+pub const display_block_at = 0x1000_3000;
+pub const memory_block_at = 0x1000_5000;
 
 /// What the engine answers at the first word. A driver that reads anything else has found a
 /// different card.
@@ -405,6 +410,12 @@ pub const Build = struct {
     core_at: u64 = core_window_at,
     /// What the endpoint of this board trains at.
     speed: u4 = gen1,
+    /// The memory the board carries behind the window, as `devices.nix` gives it. A board that
+    /// says nothing has only what the window shows, which is every board with no dram of its own.
+    dram: u64 = 0,
+    /// Workgroup memory, where the board has any. A kernel reads where it is and how large from
+    /// the core, so a board without one answers zero and a shader that needs one is refused.
+    shared: ?Aperture = null,
     /// Whether the memory on the fabric answers the engine. The register blocks answer either way,
     /// which is what an integrated build did: its link trained, its endpoint enumerated, the
     /// device table and the display registers read back, and the first access to the memory at the
@@ -439,8 +450,11 @@ pub const Build = struct {
             // The VESA dot clock for this mode at sixty hertz.
             .pixel_clock = 65_000_000,
         },
-        .pool = .{ .at = 0x8030_0000, .len = 32 * 1024 * 1024 - 0x30_0000 },
+        // Every byte of dram above the frame buffer. Only the first thirty two megabytes of it
+        // answer through the window; the rest a driver reaches over the engine.
+        .pool = .{ .at = 0x8030_0000, .len = 1024 * 1024 * 1024 - 0x30_0000 },
         .core = Core.gc1mi,
+        .dram = 1024 * 1024 * 1024,
     };
 
     /// `chenega-v1-kc705`, as `devices.nix` writes it: thirty two megabytes of window into the
@@ -452,9 +466,13 @@ pub const Build = struct {
     /// it for a driver to paint around.
     pub const kc705: Build = .{
         .window = .{ .at = 0x8000_0000, .len = 32 * 1024 * 1024 },
-        .pool = .{ .at = 0x8000_0000, .len = 32 * 1024 * 1024 },
+        .pool = .{ .at = 0x8000_0000, .len = 512 * 1024 * 1024 },
         .core = Core.gc1mi,
         .speed = gen2,
+        .dram = 512 * 1024 * 1024,
+        // Workgroup memory, which the board carries and the two other PCIe builds do not. A
+        // compute shader that wants any is refused on a board without it.
+        .shared = .{ .at = 0x1000_6000, .len = 16 * 1024 },
     };
 
     /// The board of this name. `prototype` is this runner's own card, and the rest are spelled the
@@ -471,22 +489,32 @@ pub const Build = struct {
         return null;
     }
 
-    /// How much memory the fabric needs: the window, and the two blocks past it.
+    /// How much memory the fabric needs: the board's own memory. The window is an aperture onto
+    /// the bottom of it, so a board carries far more than a host sees at once, and the engine is
+    /// how a driver reaches the rest.
     pub fn fabricSize(self: Build) u64 {
-        return self.window.len + blocks_size;
+        return if (self.dram != 0) self.dram else self.window.len;
     }
 
     /// Where the block that reports the mode sits, and where the one that reports the memory sits.
-    pub fn displayAt(self: Build) u64 {
-        return self.window.at + self.window.len;
+    /// Both are low peripherals beside the table and the core, which is where the generator puts
+    /// them. Nothing of the card's sits above the window: that address is memory.
+    pub fn displayAt(_: Build) u64 {
+        return display_block_at;
     }
 
-    pub fn poolAt(self: Build) u64 {
-        return self.displayAt() + 0x1000;
+    pub fn poolAt(_: Build) u64 {
+        return memory_block_at;
     }
 
     /// Words of instruction aperture a core needs, and bytes of private scratch. The aperture is
     /// the same size whatever the profile; the scratch is a region for each resident warp.
+    /// Bytes of workgroup memory the board carries, or none.
+    pub fn sharedBytes(self: Build) usize {
+        const each = self.shared orelse return 0;
+        return @intCast(each.len);
+    }
+
     pub fn programWords(self: Build) usize {
         return if (self.core == null) 0 else Core.max_program_words;
     }
@@ -535,6 +563,9 @@ pub const Build = struct {
         /// keeps. A card with no engine answers its registers and runs nothing.
         engine: ?Core.Engine = null,
         room: []u8 = &.{},
+        /// `sharedBytes()` of workgroup memory, for a board that carries a shared region. Every
+        /// warp of the core reaches the same bytes, which is what makes it shared.
+        shared: []u8 = &.{},
     };
 
     /// The card this build describes.
@@ -559,6 +590,8 @@ pub const Build = struct {
             .core_at = self.core_at,
             .rom = parts.rom,
             .speed = self.speed,
+            .shared = parts.shared,
+            .shared_at = if (self.shared) |each| each.at else 0,
             .memory_answers = self.memory_answers,
         };
     }
@@ -598,6 +631,7 @@ pub const Build = struct {
 
         self.window.at = try Settings.numberOr(settings, "window", self.window.at);
         self.window.len = try Settings.numberOr(settings, "windowsize", self.window.len);
+        self.dram = try Settings.numberOr(settings, "dram", self.dram);
         self.window.wide = Settings.flag(settings, "wide", self.window.wide);
         self.memory_answers = !Settings.flag(settings, "deaf-memory", !self.memory_answers);
 
@@ -742,8 +776,11 @@ pub const Build = struct {
         }
 
         if (self.pool) |each| {
+            // The card's memory bounds the pool, not the window. A board carries more memory than
+            // a host sees at once, and the part past the window is handed out like the rest: a
+            // driver reaches it over the engine instead of through the aperture.
             if (each.len == 0 or each.at < self.window.at) return error.PoolOutside;
-            if (each.at + each.len > self.window.at + self.window.len) return error.PoolOutside;
+            if (each.at + each.len > self.window.at + self.fabricSize()) return error.PoolOutside;
             if (self.display) |shown| {
                 const rows = @as(u64, shown.pitch) * shown.height;
                 if (each.at < shown.framebuffer + rows and shown.framebuffer < each.at + each.len) {
@@ -824,6 +861,11 @@ display_at: u64 = 0,
 rom: []const u8 = &.{},
 /// What the link trains at, which belongs to the board rather than to the card.
 speed: u4 = gen1,
+/// The board's workgroup memory, and where it answers on the fabric. Every warp of the core
+/// reaches the same bytes. A board without one has neither, and a kernel that asks is refused.
+shared: []u8 = &.{},
+shared_at: u64 = 0,
+
 /// Whether the memory on the fabric answers the engine. The register blocks answer either way,
 /// until the first access to memory takes them with it.
 memory_answers: bool = true,
@@ -1444,7 +1486,18 @@ fn fabricTableWord(self: *Glacier, at: u64) ?u32 {
 
 /// One word of the fabric: a block where the address is inside one, and the card's memory
 /// everywhere else. There is one fabric, and the engine and the window are two ways in.
+/// The bytes of workgroup memory an address names, or nothing where it names none. Plain memory,
+/// read and written like the fabric's own, and nowhere near it: the board puts it with the low
+/// peripherals rather than in dram.
+fn sharedWord(self: *Glacier, at: u64) ?*[4]u8 {
+    if (self.shared.len < 4 or at < self.shared_at) return null;
+    const within = at - self.shared_at;
+    if (within > self.shared.len - 4) return null;
+    return self.shared[@intCast(within)..][0..4];
+}
+
 fn fabricRead(self: *Glacier, at: u64) ?u32 {
+    if (self.sharedWord(at)) |word| return std.mem.readInt(u32, word, .little);
     if (self.fabricTableWord(at)) |value| return value;
     if (self.displayWord(at)) |value| return value;
     if (self.poolWord(at)) |value| return value;
@@ -1456,6 +1509,10 @@ fn fabricRead(self: *Glacier, at: u64) ?u32 {
 /// Returns whether the write landed. A write into the display block reaches a register rather than
 /// memory, and nothing here changes a mode, so it is taken and dropped.
 fn fabricWrite(self: *Glacier, at: u64, value: u32) bool {
+    if (self.sharedWord(at)) |word| {
+        std.mem.writeInt(u32, word, value, .little);
+        return true;
+    }
     // The table is read only wherever it is served, so a write to it is taken and dropped.
     if (at >= fabric_table_at and at - fabric_table_at < registers_size) return true;
     // What the card has left over is the card's to say. A driver reads it and does not write it.
@@ -1511,6 +1568,7 @@ fn landed(self: *Glacier, at: u64, bytes: u64, through_window: bool) void {
 fn silent(self: *Glacier, at: u64) bool {
     if (self.fabric_quiet) return true;
     if (self.memory_answers) return false;
+    if (self.sharedWord(at) != null) return false;
     if (at >= fabric_table_at and at - fabric_table_at < registers_size) return false;
     if (self.displayWord(at) != null) return false;
     if (self.poolWord(at) != null) return false;
@@ -1843,6 +1901,66 @@ test "a card whose memory answers is not silenced by reading it" {
     push(&one, Fixture.host_at, Fixture.fabric_at, 8, true, 1);
     try testing.expectEqual(Failure.none, recordAt(&fixture, 0).code);
     try testing.expectEqual(false, one.fabric_quiet);
+}
+
+test "a board carries the memory and the blocks its design gives it" {
+    // `devices.nix` and the generated design are what these answer to. A board carries far more
+    // memory than the window shows, and the blocks are low peripherals beside the table and the
+    // core rather than anything above the window.
+    const ax = Build.ax7203;
+    try testing.expectEqual(@as(u64, 1024 * 1024 * 1024), ax.dram);
+    try testing.expectEqual(@as(u64, 32 * 1024 * 1024), ax.window.len);
+    try testing.expectEqual(@as(u64, 1024 * 1024 * 1024), ax.fabricSize());
+
+    const kc = Build.kc705;
+    try testing.expectEqual(@as(u64, 512 * 1024 * 1024), kc.dram);
+    try testing.expectEqual(@as(u64, 32 * 1024 * 1024), kc.window.len);
+
+    // The four block addresses the generator writes, which a driver reads out of the table.
+    try testing.expectEqual(@as(u64, 0x1000_1000), fabric_table_at);
+    try testing.expectEqual(@as(u64, 0x1000_3000), ax.displayAt());
+    try testing.expectEqual(@as(u64, 0x1000_5000), ax.poolAt());
+    try testing.expectEqual(@as(u64, 0x1001_0000), core_window_at);
+
+    // Every board names the same ones, because one generator places them.
+    try testing.expectEqual(ax.displayAt(), kc.displayAt());
+    try testing.expectEqual(ax.poolAt(), Build.prototype.poolAt());
+
+    // The pool reaches past the window, into memory only the engine answers for.
+    const pool = ax.pool.?;
+    try testing.expectEqual(true, pool.at + pool.len > ax.window.at + ax.window.len);
+
+    // A warp spills into its scratch, so a pool that reached it would hand out memory a kernel is
+    // already using. Every board keeps the two apart.
+    for ([_]Build{ ax, kc, Build.prototype }) |shape| {
+        const each = shape.pool orelse continue;
+        try testing.expectEqual(true, each.at + each.len <= shape.scratchAt());
+    }
+}
+
+test "a board with workgroup memory answers there, and one without it does not" {
+    // `devices.nix` gives `shared:0x10006000:16K` to the kc705 and to the ulx3s. The ax7203 puts
+    // its raster block at that address instead, so it has none, and a shader that wants workgroup
+    // memory is refused on it rather than handed something that is not there.
+    const kc = Build.kc705;
+    try testing.expectEqual(@as(u64, 0x1000_6000), kc.shared.?.at);
+    try testing.expectEqual(@as(usize, 16 * 1024), kc.sharedBytes());
+    try testing.expectEqual(@as(?Aperture, null), Build.ax7203.shared);
+    try testing.expectEqual(@as(usize, 0), Build.ax7203.sharedBytes());
+
+    var fixture: Fixture = .{};
+    var room: [16 * 1024]u8 = @splat(0);
+    var one = kc.card(.{ .memory = &fixture.memory, .fabric = &.{}, .shared = &room });
+
+    // Plain memory: what a warp writes there is what the next one reads, which is the whole of
+    // what makes it shared.
+    try testing.expectEqual(true, one.fabricWrite(0x1000_6000, 0xcafe));
+    try testing.expectEqual(@as(u32, 0xcafe), one.fabricRead(0x1000_6000).?);
+    try testing.expectEqual(true, one.fabricWrite(0x1000_9ffc, 1));
+    try testing.expectEqual(@as(u32, 1), one.fabricRead(0x1000_9ffc).?);
+
+    // And it ends where the board says. The word past it is nobody's.
+    try testing.expectEqual(@as(?u32, null), one.fabricRead(0x1000_a000));
 }
 
 test "the memory block says whether the controller calibrated" {
@@ -2651,7 +2769,8 @@ test "the kc705 board is the card the demo runs on" {
     try testing.expectEqual(@as(u64, 0x8000_0000), shape.window.at);
     try testing.expectEqual(@as(u64, 32 * 1024 * 1024), shape.window.len);
     try testing.expectEqual(@as(?Display, null), shape.display);
-    try testing.expectEqual(@as(u64, 32 * 1024 * 1024), shape.pool.?.len);
+    try testing.expectEqual(@as(u64, 512 * 1024 * 1024), shape.pool.?.len);
+    try testing.expectEqual(@as(u64, 512 * 1024 * 1024), shape.dram);
 
     // Sixteen warps of eight kilobytes each, which is what the board carves off the top of its
     // memory for them.
@@ -2755,8 +2874,8 @@ test "a card is placed where its shape says, and nothing else places it" {
 
     // Small on purpose. The fabric is memory this test holds, so the window and the mode are the
     // smallest pair that still names every block the board has.
-    const shape = try Build.parse("board=chenega-v1-ax7203,windowsize=16K,res=64x32");
-    var fabric: [0x4000 + Build.blocks_size]u8 = @splat(0);
+    const shape = try Build.parse("board=chenega-v1-ax7203,windowsize=16K,dram=16K,res=64x32");
+    var fabric: [0x4000]u8 = @splat(0);
     var program: [Core.max_program_words]u32 = @splat(0);
     var scratch: [16 * 8192]u8 = @splat(0);
 
