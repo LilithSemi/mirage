@@ -247,6 +247,19 @@ const range_stride = 0x10;
 /// memory the card keeps for itself.
 const range_usable: u32 = 1;
 
+/// Where the memory controller says how it is, inside the block's header, and what the word holds.
+/// A driver reads this before it touches memory, because a controller that has not calibrated
+/// answers nothing and halts whoever asks. The Xilinx controller on the boards never sets
+/// `dram_cal_failed`: it retries for ever instead, so a count of attempts that climbs is the only
+/// sign of trouble.
+const dram_status_at = 0x10;
+const dram_init_done: u32 = 1 << 0;
+const dram_cal_done: u32 = 1 << 1;
+const dram_cal_failed: u32 = 1 << 2;
+const dram_present: u32 = 1 << 3;
+const dram_state_shift = 8;
+const dram_attempts_shift = 24;
+
 /// Memory the card has left over, which a driver hands out to whoever asks. The frame buffers and
 /// the card's own scratch are already taken out of this, so every byte of it is free.
 pub const Pool = struct {
@@ -392,6 +405,12 @@ pub const Build = struct {
     core_at: u64 = core_window_at,
     /// What the endpoint of this board trains at.
     speed: u4 = gen1,
+    /// Whether the memory on the fabric answers the engine. The register blocks answer either way,
+    /// which is what an integrated build did: its link trained, its endpoint enumerated, the
+    /// device table and the display registers read back, and the first access to the memory at the
+    /// bottom of the fabric halted. After that one access nothing answered, reset or not, so this
+    /// takes the whole fabric with it rather than only the memory.
+    memory_answers: bool = true,
 
     /// A page for the block that reports the mode and a page for the block that reports the
     /// memory, both past the window so a guest painting the frame buffer cannot write over what
@@ -540,6 +559,7 @@ pub const Build = struct {
             .core_at = self.core_at,
             .rom = parts.rom,
             .speed = self.speed,
+            .memory_answers = self.memory_answers,
         };
     }
 
@@ -579,6 +599,7 @@ pub const Build = struct {
         self.window.at = try Settings.numberOr(settings, "window", self.window.at);
         self.window.len = try Settings.numberOr(settings, "windowsize", self.window.len);
         self.window.wide = Settings.flag(settings, "wide", self.window.wide);
+        self.memory_answers = !Settings.flag(settings, "deaf-memory", !self.memory_answers);
 
         if (Settings.get(settings, "res")) |said| {
             if (std.mem.eql(u8, said, "none")) {
@@ -803,6 +824,13 @@ display_at: u64 = 0,
 rom: []const u8 = &.{},
 /// What the link trains at, which belongs to the board rather than to the card.
 speed: u4 = gen1,
+/// Whether the memory on the fabric answers the engine. The register blocks answer either way,
+/// until the first access to memory takes them with it.
+memory_answers: bool = true,
+/// Whether the fabric has stopped answering at all. One access to memory that does not answer
+/// sets this, and nothing clears it: on the board a reset of the engine did not bring the other
+/// slaves back.
+fabric_quiet: bool = false,
 
 /// The descriptor the push registers hold. A read gives back what was written, as the hardware's
 /// own staging registers do, and a commit copies it into the queue.
@@ -985,6 +1013,21 @@ fn entryAt(self: *const Glacier, index: usize) ?Entry {
 ///
 /// One range, because the card has one pool. A driver reads the count and the stride first, so a
 /// card with more would answer here and need nothing else changed.
+/// What the memory controller says about itself. A controller whose memory answers calibrated on
+/// the first pass and is done with it. One whose memory does not answer is wired and started and
+/// calibrating still, which is where the board stopped, so the attempt count stands well past the
+/// first pass.
+fn memoryStatus(self: *const Glacier) u32 {
+    const started = dram_present | dram_init_done;
+    if (self.memory_answers) return (1 << dram_attempts_shift) | dram_cal_done | started;
+    return (retried << dram_attempts_shift) | (calibrating << dram_state_shift) | started;
+}
+
+/// Where a controller that cannot calibrate is left: a state that is not the one it finishes in,
+/// and more attempts than any working controller takes.
+const calibrating: u32 = 0x0b;
+const retried: u32 = 0x2a;
+
 fn poolWord(self: *const Glacier, at: u64) ?u32 {
     const pool = self.pool orelse return null;
     if (at < self.pool_at) return null;
@@ -996,6 +1039,7 @@ fn poolWord(self: *const Glacier, at: u64) ?u32 {
         0x04 => memory_version,
         0x08 => 1,
         0x0c => range_stride,
+        dram_status_at => self.memoryStatus(),
         else => 0,
     };
 
@@ -1461,6 +1505,20 @@ fn landed(self: *Glacier, at: u64, bytes: u64, through_window: bool) void {
     if (at >= each.at and at < each.at + each.len) self.outside_framebuffer += bytes;
 }
 
+/// Whether this word of the fabric answers the engine, and takes the rest of the fabric with it
+/// where it does not. A register block answers while the memory still does. The first word of
+/// memory that does not answer silences every slave, which is what the board did.
+fn silent(self: *Glacier, at: u64) bool {
+    if (self.fabric_quiet) return true;
+    if (self.memory_answers) return false;
+    if (at >= fabric_table_at and at - fabric_table_at < registers_size) return false;
+    if (self.displayWord(at) != null) return false;
+    if (self.poolWord(at) != null) return false;
+    if (self.withinCore(at) != null) return false;
+    self.fabric_quiet = true;
+    return true;
+}
+
 /// Moves the words of one descriptor, and says what stopped it. The count is kept as each word
 /// lands, so a transfer that stopped half way says how far it got.
 fn carry(self: *Glacier, host: u64, local: u64, length: u32, to_host: bool, moved: *u32) Failure {
@@ -1471,6 +1529,7 @@ fn carry(self: *Glacier, host: u64, local: u64, length: u32, to_host: bool, move
         const from = host + taken;
         const at = local + taken;
 
+        if (self.silent(at)) return .fabric_timeout;
         if (to_host) {
             const word = self.fabricRead(at) orelse return .fabric;
             var bytes: [4]u8 = undefined;
@@ -1743,6 +1802,74 @@ test "a transfer that runs off the fabric stops where it ran out" {
     // One word landed before it ran out, and the record says so rather than reading as the length
     // that was asked for.
     try testing.expectEqual(@as(u32, 4), answer.moved);
+}
+
+test "memory that does not answer silences the whole fabric after one access" {
+    var fixture: Fixture = .{};
+    var one = fixture.card();
+    one.memory_answers = false;
+
+    // The device table answers while the memory has not been touched, which is how far the board
+    // got: a link that trained, an endpoint that enumerated and a table that read back.
+    arm(&one);
+    push(&one, Fixture.host_at, fabric_table_at, 4, true, 1);
+    try testing.expectEqual(Failure.none, recordAt(&fixture, 0).code);
+
+    // The first word of memory halts and moves nothing.
+    arm(&one);
+    push(&one, Fixture.host_at, Fixture.fabric_at, 8, true, 2);
+    const first = recordAt(&fixture, 0);
+    try testing.expectEqual(Failure.fabric_timeout, first.code);
+    try testing.expectEqual(@as(u32, 0), first.moved);
+
+    // And it took the table with it. A reset of the engine does not bring it back, because the
+    // board's other slaves did not come back either.
+    arm(&one);
+    push(&one, Fixture.host_at, fabric_table_at, 4, true, 3);
+    try testing.expectEqual(Failure.fabric_timeout, recordAt(&fixture, 0).code);
+
+    // A write never reached the memory, so what was there is what is still there.
+    arm(&one);
+    push(&one, Fixture.host_at, Fixture.fabric_at, 8, false, 4);
+    try testing.expectEqual(Failure.fabric_timeout, recordAt(&fixture, 0).code);
+    try testing.expectEqual(@as(u8, 0), fixture.fabric_bytes[0]);
+}
+
+test "a card whose memory answers is not silenced by reading it" {
+    var fixture: Fixture = .{};
+    var one = fixture.card();
+
+    arm(&one);
+    push(&one, Fixture.host_at, Fixture.fabric_at, 8, true, 1);
+    try testing.expectEqual(Failure.none, recordAt(&fixture, 0).code);
+    try testing.expectEqual(false, one.fabric_quiet);
+}
+
+test "the memory block says whether the controller calibrated" {
+    const shape = Build.prototype;
+    var fixture: Fixture = .{};
+    var one = shape.card(.{ .memory = &fixture.memory, .fabric = &.{} });
+
+    // A controller whose memory answers: wired, started, calibrated, one pass.
+    try testing.expectEqual(@as(u32, 0x0100000B), one.poolWord(one.pool_at + dram_status_at).?);
+
+    // And one whose memory does not: wired and started, calibrating still, well past one pass. A
+    // driver reads this and fails the probe without touching memory, so no transfer halts.
+    one.memory_answers = false;
+    const stuck = one.poolWord(one.pool_at + dram_status_at).?;
+    try testing.expectEqual(dram_present | dram_init_done, stuck & 0xff);
+    try testing.expectEqual(@as(u32, 0), stuck & dram_cal_done);
+    try testing.expectEqual(@as(u32, 0), stuck & dram_cal_failed);
+    try testing.expectEqual(true, stuck >> dram_attempts_shift > 1);
+    try testing.expectEqual(false, one.fabric_quiet);
+}
+
+test "a board takes memory that does not answer" {
+    const quiet = try Build.parse("board=chenega-v1-ax7203,deaf-memory");
+    try testing.expectEqual(false, quiet.memory_answers);
+    // A board says nothing about this, so the memory answers unless a caller asks otherwise.
+    const normal = try Build.parse("board=chenega-v1-ax7203");
+    try testing.expectEqual(true, normal.memory_answers);
 }
 
 test "a transfer to memory the guest does not have is a completion that never came back" {
