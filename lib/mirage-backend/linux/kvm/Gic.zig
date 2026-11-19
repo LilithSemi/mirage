@@ -78,6 +78,9 @@ dropped: u64 = 0,
 /// Attributes the kernel would not report or would not take when state was carried.
 refused_reads: usize = 0,
 refused_writes: usize = 0,
+/// Lines this process lowered and has not raised since. Lowering one again changes nothing in the
+/// kernel and costs a system call.
+known_low: std.StaticBitSet(interrupts) = .empty,
 
 fn attribute(self: Gic, attr_group: u32, attr: u64, addr: u64) Error!void {
     const request: DeviceAttr = .{
@@ -139,9 +142,14 @@ fn inject(self: *Gic, intid: u32, level: bool) void {
         self.dropped += 1;
         return;
     }
+    const cached = intid < interrupts;
+    if (!level and cached and self.known_low.isSet(intid)) return;
+
     self.vm.setIrq(intid - spi_base, level) catch {
         self.dropped += 1;
+        return;
     };
+    if (cached) self.known_low.setValue(intid, !level);
 }
 
 fn askRaise(ctx: *anyopaque, intid: u32) void {
@@ -410,6 +418,7 @@ pub fn save(self: *Gic, cpus: usize, into: []u8) Error!usize {
 pub fn load(self: *Gic, from: []const u8) Error!usize {
     var at: usize = 0;
     var written: usize = 0;
+    self.known_low = .empty;
 
     while (at + State.entry_size <= from.len) {
         const attr_group = std.mem.readInt(u32, from[at..][0..4], .little);

@@ -145,6 +145,9 @@ gateway_mac: net.Mac,
 resolver: net.Ip4 = .{ 1, 1, 1, 1 },
 
 flows: [max_flows]Flow = @splat(.{}),
+/// How many entries of each table are in use, so a poll with nothing open reads neither table.
+flows_open: usize = 0,
+streams_open: usize = 0,
 
 /// Whoever decides what the guest may reach, if anybody does.
 broker: ?Broker = null,
@@ -174,6 +177,7 @@ pub fn deinit(self: *Nat) void {
         if (each.used) _ = system.close(each.handle);
         each.* = .{};
     }
+    self.flows_open = 0;
     for (&self.streams) |*open| self.close(open);
 }
 
@@ -398,6 +402,7 @@ fn flowFor(self: *Nat, guest_port: u16, remote: net.Ip4, seen: net.Ip4, remote_p
         .handle = handle,
         .quiet = 0,
     };
+    self.flows_open += 1;
     return free;
 }
 
@@ -423,6 +428,7 @@ pub fn poll(self: *Nat, into: []u8) ?[]const u8 {
     // waiting on everything it asked for.
     if (self.pollStreams(into)) |frame| return frame;
 
+    if (self.flows_open == 0) return null;
     for (&self.flows) |*each| {
         if (!each.used) continue;
 
@@ -433,6 +439,7 @@ pub fn poll(self: *Nat, into: []u8) ?[]const u8 {
             if (each.quiet > idle_turns) {
                 _ = system.close(each.handle);
                 each.* = .{};
+                self.flows_open -= 1;
             }
             continue;
         }
@@ -606,6 +613,7 @@ fn openStream(self: *Nat, segment: net.Tcp, remote: net.Ip4, into: []u8) ?[]cons
         .our_acknowledged = 1,
         .guest_window = segment.window,
     };
+    self.streams_open += 1;
     self.streams_opened += 1;
     return null;
 }
@@ -681,6 +689,7 @@ fn sendStream(self: *Nat, stream: *Stream, into: []u8) ?[]const u8 {
 
 /// Move one connection along: finish opening it, or read what the far end sent.
 fn pollStreams(self: *Nat, into: []u8) ?[]const u8 {
+    if (self.streams_open == 0) return null;
     for (&self.streams) |*each| {
         if (each.state == .free) continue;
 
@@ -801,8 +810,10 @@ fn streamFor(self: *Nat, guest_port: u16, addressed: net.Ip4, remote_port: u16) 
 }
 
 fn close(self: *Nat, stream: *Stream) void {
-    _ = self;
-    if (stream.state != .free) _ = system.close(stream.handle);
+    if (stream.state != .free) {
+        _ = system.close(stream.handle);
+        self.streams_open -= 1;
+    }
     stream.* = .{};
 }
 
@@ -1081,6 +1092,7 @@ test "a guest opens a connection, sends, is answered, and closes it" {
     };
     try std.testing.expect(nat.fromGuest(guestSegment(&nat, remote, opening, &.{}, &frame), &answer) == null);
     try testing.expectEqual(@as(u64, 1), nat.streams_opened);
+    try testing.expectEqual(@as(usize, 1), nat.streams_open);
 
     // Turning the handle until it says the connection is open.
     const accepted: net.Tcp = blk: {
