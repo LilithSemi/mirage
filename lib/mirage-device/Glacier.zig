@@ -856,6 +856,8 @@ table_found: u64 = 0,
 /// asked to use it writes this, so it separates a driver that refused from one that was never
 /// called.
 mode_selects: u64 = 0,
+/// How many times a driver moved the scanout, which is how many frames it meant to show.
+flips: u64 = 0,
 /// Frames the display has begun, which is what its counter answers.
 ///
 /// Nothing here scans out, so the card cannot know when a frame starts: whoever runs the machine
@@ -1418,11 +1420,20 @@ fn fabricWrite(self: *Glacier, at: u64, value: u32) bool {
         return true;
     }
     if (self.displayWord(at) != null) {
-        // The one register in the block a driver writes. Firmware asks for a mode through the
-        // protocol the driver published, and this is the only way that ask reaches the card.
-        if (self.display != null and at == self.display_at + displays_at + 0x08) {
-            self.mode_selects += 1;
-            self.tell(.{ .mode = .{ .display = 0, .value = value } });
+        if (self.display) |*shown| {
+            // The one register in the block a driver writes. Firmware asks for a mode through the
+            // protocol the driver published, and this is the only way that ask reaches the card.
+            if (at == self.display_at + displays_at + 0x08) {
+                self.mode_selects += 1;
+                self.tell(.{ .mode = .{ .display = 0, .value = value } });
+            }
+            // Where the scanout reads from. A flip is this write and nothing else, so a card that
+            // dropped it would show the buffer it started with for ever while a driver swapped
+            // between two others.
+            if (at == self.display_at + displays_at + 0x1c) {
+                shown.framebuffer = value;
+                self.flips += 1;
+            }
         }
         return true;
     }
@@ -1476,7 +1487,6 @@ fn carry(self: *Glacier, host: u64, local: u64, length: u32, to_host: bool, move
 
 /// The aperture is fabric memory seen directly, which is what lets a frame buffer be written by
 /// the guest rather than carried by the engine.
-
 /// Say, once, that the window is worth being memory. The access that asks is still served here.
 fn askMemory(self: *Glacier) void {
     if (self.asked_memory) return;
@@ -2638,4 +2648,27 @@ test "a card is placed where its shape says, and nothing else places it" {
     const fourth = table_at + entries_at + 3 * entry_stride;
     try testing.expectEqual(Core.kind, peek(&one, fourth));
     try testing.expectEqual(@as(u32, @truncate(shape.core_at)), peek(&one, fourth + 0x04));
+}
+
+test "a flip moves what the screen shows, because that write is the whole of a flip" {
+    var fixture: Fixture = .{};
+    var one = fixture.card();
+    one.aperture = .{ .at = Fixture.fabric_at, .len = fixture.fabric_bytes.len };
+    one.display = .{ .width = 4, .height = 2, .pitch = 16, .framebuffer = Fixture.fabric_at };
+    one.display_at = Fixture.fabric_at + 0x1000;
+
+    // Two buffers, one word of each written where the first row starts.
+    var handler = one.regions();
+    handler.vtable.write(handler.ctx, window_region, 0, .word, 0x1111_1111);
+    handler.vtable.write(handler.ctx, window_region, 32, .word, 0x2222_2222);
+    try testing.expectEqual(@as(u8, 0x11), one.screen().?[0]);
+
+    // The driver points the scanout at the second one. A card that dropped this would show the
+    // first buffer for ever.
+    _ = one.fabricWrite(one.display_at + displays_at + 0x1c, @intCast(Fixture.fabric_at + 32));
+    try testing.expectEqual(@as(u8, 0x22), one.screen().?[0]);
+    try testing.expectEqual(@as(u64, 1), one.flips);
+
+    // And a driver reads back where it put it.
+    try testing.expectEqual(@as(u64, Fixture.fabric_at + 32), one.displayWord(one.display_at + displays_at + 0x1c).?);
 }
