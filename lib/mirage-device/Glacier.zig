@@ -858,6 +858,9 @@ table_found: u64 = 0,
 mode_selects: u64 = 0,
 /// How many times a driver moved the scanout, which is how many frames it meant to show.
 flips: u64 = 0,
+/// Where the scanout moves at the next frame. The gateware takes a new base at a frame start, so
+/// a flip written mid frame shows the buffer it replaces until that frame ends.
+pending_scanout: ?u64 = null,
 /// Frames the display has begun, which is what its counter answers.
 ///
 /// Nothing here scans out, so the card cannot know when a frame starts: whoever runs the machine
@@ -1420,18 +1423,18 @@ fn fabricWrite(self: *Glacier, at: u64, value: u32) bool {
         return true;
     }
     if (self.displayWord(at) != null) {
-        if (self.display) |*shown| {
+        if (self.display != null) {
             // The one register in the block a driver writes. Firmware asks for a mode through the
             // protocol the driver published, and this is the only way that ask reaches the card.
             if (at == self.display_at + displays_at + 0x08) {
                 self.mode_selects += 1;
                 self.tell(.{ .mode = .{ .display = 0, .value = value } });
             }
-            // Where the scanout reads from. A flip is this write and nothing else, so a card that
-            // dropped it would show the buffer it started with for ever while a driver swapped
-            // between two others.
+            // Where the scanout reads from. The gateware takes a new base at the next frame start, so
+            // this is held until then. A card that dropped it would show the buffer it started
+            // with for ever while a driver swapped between two others.
             if (at == self.display_at + displays_at + 0x1c) {
-                shown.framebuffer = value;
+                self.pending_scanout = value;
                 self.flips += 1;
             }
         }
@@ -2317,6 +2320,12 @@ test "a card nobody is watching tells nothing and works the same" {
 /// A card with no display takes this and keeps nothing, because a counter nobody can read is not
 /// worth a case of its own at the call site.
 pub fn frame(self: *Glacier) void {
+    // A base a driver wrote during the last frame takes effect here, which is where the gateware
+    // takes it.
+    if (self.pending_scanout) |next| {
+        if (self.display) |*shown| shown.framebuffer = next;
+        self.pending_scanout = null;
+    }
     self.frames += 1;
 }
 
@@ -2650,7 +2659,7 @@ test "a card is placed where its shape says, and nothing else places it" {
     try testing.expectEqual(@as(u32, @truncate(shape.core_at)), peek(&one, fourth + 0x04));
 }
 
-test "a flip moves what the screen shows, because that write is the whole of a flip" {
+test "a flip moves the scanout at the next frame, the way the gateware takes it" {
     var fixture: Fixture = .{};
     var one = fixture.card();
     one.aperture = .{ .at = Fixture.fabric_at, .len = fixture.fabric_bytes.len };
@@ -2666,6 +2675,10 @@ test "a flip moves what the screen shows, because that write is the whole of a f
     // The driver points the scanout at the second one. A card that dropped this would show the
     // first buffer for ever.
     _ = one.fabricWrite(one.display_at + displays_at + 0x1c, @intCast(Fixture.fabric_at + 32));
+    // The write alone does not move it: the gateware takes a new base at a frame start, so a
+    // picture taken between the two still holds the buffer being replaced.
+    try testing.expectEqual(@as(u8, 0x11), one.screen().?[0]);
+    one.frame();
     try testing.expectEqual(@as(u8, 0x22), one.screen().?[0]);
     try testing.expectEqual(@as(u64, 1), one.flips);
 
