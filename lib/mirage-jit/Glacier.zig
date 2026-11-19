@@ -316,7 +316,9 @@ fn regionFor(self: *Jit, pc: u32, program: []const u32) !Run {
     };
     errdefer code.deinit();
 
-    try self.spent.ensureUnusedCapacity(self.allocator, 1);
+    // Room for every region held, not for this one alone: a flush lets go of all of them at once
+    // and cannot ask for memory, so what it will need is taken here.
+    try self.spent.ensureUnusedCapacity(self.allocator, self.held.items.len + 1);
     try self.held.append(self.allocator, .{ .entry = pc, .code = code });
     self.compiled += 1;
     return self.held.items[self.held.items.len - 1].code.entry(Run, 0);
@@ -1082,4 +1084,29 @@ test "a kernel answers the same whether the lifted form was tuned or not" {
 
     try std.testing.expectEqual(@as(u32, 6 * 7 * 4 - 6), answers[0]);
     try std.testing.expectEqual(answers[0], answers[1]);
+}
+
+test "a kernel of several regions makes room for every one of them" {
+    var fixture: Fixture = .{ .gpa = std.testing.allocator };
+    try fixture.open();
+    defer fixture.close();
+
+    // Longer than one region covers, so the kernel is compiled as several. A host that writes the
+    // next kernel over this one has to let go of all of them at once, and the room for that is
+    // taken while they are compiled.
+    var program: [lift.region_words * 12 + 1]u32 = undefined;
+    for (program[0 .. program.len - 1]) |*word| word.* = rv.addi(.x1, .x1, 1);
+    program[program.len - 1] = encode.ebreak;
+    fixture.load(&program);
+    fixture.launch(0);
+    try fixture.settle();
+    try std.testing.expect(fixture.jit.compiled > 8);
+
+    // The next kernel, which the engine forgets the last one for.
+    for (program[0 .. program.len - 1]) |*word| word.* = rv.addi(.x2, .x2, 2);
+    fixture.load(&program);
+    fixture.launch(0);
+    try fixture.settle();
+
+    try std.testing.expect(fixture.core().read(Core.reg.status) & Core.status_fault == 0);
 }
