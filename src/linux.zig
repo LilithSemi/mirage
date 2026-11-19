@@ -1111,12 +1111,18 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []cons
         if (gpu.strayed != 0) {
             try say.print("glacier: {d} accesses named fabric the card does not have\n", .{gpu.strayed});
         }
+        // Every warp is taken down before anything is said about them, because a kernel that
+        // never ends is still running while a report is written.
+        if (gpu.core) |*each| each.quiet();
         // A kernel this host could not compile reads to a guest like a kernel that faulted, so the
         // difference is said here, with the word that stopped it: a count alone sends whoever
         // reads it hunting through hundreds of words for the one that is not ours.
         if (runner) |each| {
             if (each.refused != 0) {
                 try say.print("glacier: {d} kernels used words this host cannot run, first 0x{x:0>8} at word {d}\n", .{ each.refused, each.refused_word, each.refused_at });
+            }
+            if (each.stopped != 0) {
+                try say.print("glacier: {d} warps were stopped mid kernel, the first at word {d}\n", .{ each.stopped, each.stopped_at / 4 });
             }
         }
     }

@@ -65,6 +65,11 @@ refused: u64 = 0,
 lanes: u32 = 0,
 refused_word: u32 = 0,
 refused_at: u32 = 0,
+/// Warps that were stopped where they looped rather than retiring, and the word the first of them
+/// was on. A kernel that never ends reads to a host as a submission that timed out, and the pc is
+/// what says which loop it was in.
+stopped: u64 = 0,
+stopped_at: u32 = 0,
 
 /// What a warp reports where its words are words this cannot run.
 ///
@@ -223,7 +228,11 @@ fn carry(ctx: *anyopaque, state: []u8, program: []const u32) Core.Stop {
         @backingInt(lift.Exit.faulted) => .faulted,
         @backingInt(lift.Exit.parked) => .parked,
         @backingInt(lift.Exit.jumped) => .jumped,
-        @backingInt(lift.Exit.stopped) => .stopped,
+        @backingInt(lift.Exit.stopped) => blk: {
+            self.stopped += 1;
+            if (self.stopped_at == 0) self.stopped_at = one.warp.pc;
+            break :blk .stopped;
+        },
         // A compiled region answers with one of the five. Anything else is this side having
         // compiled something other than what it lifted.
         else => unreachable,
@@ -704,6 +713,125 @@ test "the float lanes add, subtract, multiply and divide" {
     }
 }
 
+/// A lane word whose second operand is another lane register.
+fn opivv(funct6: u32, vd: u32, vs2: u32, vs1: u32, every: bool) u32 {
+    const vm: u32 = if (every) 1 else 0;
+    return (funct6 << 26) | (vm << 25) | (vs2 << 20) | (vs1 << 15) | (vd << 7) | 0x57;
+}
+
+/// A lane word that reads the mask set or reduces across lanes, which is how a kernel turns what
+/// its lanes found into a branch it can take.
+fn opmvv(funct6: u32, vd: u32, vs2: u32, vs1: u32) u32 {
+    return (funct6 << 26) | (1 << 25) | (vs2 << 20) | (vs1 << 15) | (2 << 12) | (vd << 7) | 0x57;
+}
+
+/// A lane word whose second operand is a five bit immediate.
+fn opivi(funct6: u32, vd: u32, vs2: u32, imm: u32, every: bool) u32 {
+    const vm: u32 = if (every) 1 else 0;
+    return (funct6 << 26) | (vm << 25) | (vs2 << 20) | (imm << 15) | (3 << 12) | (vd << 7) | 0x57;
+}
+
+test "a merge takes the lane the mask names, and a masked add leaves the rest alone" {
+    var fixture: Fixture = .{ .gpa = std.testing.allocator };
+    try fixture.open();
+    defer fixture.close();
+
+    // How a predicated loop carries a counter: the lanes still working take the new value and the
+    // lanes that have left keep the old one. A merge with its two sides the other way round, or a
+    // masked add that writes every lane, gives a counter that never advances for the lanes that
+    // matter, and a loop that tests it never ends.
+    fixture.load(&.{
+        rv.lui(.x1, windowHigh()),
+        rv.addi(.x2, .x0, 5),
+        rv.sw(.x2, .x1, 0),
+        rv.sw(.x2, .x1, 4),
+        rv.sw(.x2, .x1, 8),
+        rv.sw(.x2, .x1, 12),
+        rv.addi(.x2, .x0, 9),
+        rv.sw(.x2, .x1, 16),
+        rv.sw(.x2, .x1, 20),
+        rv.sw(.x2, .x1, 24),
+        rv.sw(.x2, .x1, 28),
+        rv.addi(.x3, .x1, 16),
+        vle32(1, 1),
+        vle32(2, 3),
+
+        // A mask of the even lanes: each lane's own number, its low bit, then the lanes whose low
+        // bit is clear.
+        opmvv(0x14, 3, 0, 17),
+        opivi(0x09, 3, 3, 1, true),
+        opivi(0x18, 0, 3, 0, true),
+
+        // The mask picks v1, the lanes it does not name keep v2.
+        opivv(0x17, 5, 2, 1, false),
+        rv.addi(.x3, .x1, 64),
+        vse32(5, 3),
+
+        // One added to v2 under the same mask, into a register that holds nothing yet, so a lane
+        // the mask leaves out reads as the nothing it started with.
+        opivi(0x00, 6, 2, 1, false),
+        rv.addi(.x3, .x1, 80),
+        vse32(6, 3),
+        encode.ebreak,
+    });
+    fixture.launch(0);
+    try fixture.settle();
+
+    try std.testing.expectEqual(@as(u64, 0), fixture.jit.refused);
+    const merged = [_]u32{ 5, 9, 5, 9 };
+    const added = [_]u32{ 10, 0, 10, 0 };
+    for (0..fixture.card.core.?.shape.lanes) |lane| {
+        try std.testing.expectEqual(merged[lane], fixture.word(16 + lane));
+        try std.testing.expectEqual(added[lane], fixture.word(20 + lane));
+    }
+}
+test "a kernel takes what its lanes found back to the scalar side" {
+    var fixture: Fixture = .{ .gpa = std.testing.allocator };
+    try fixture.open();
+    defer fixture.close();
+
+    // A loop ends when the lanes agree that there is nothing left, so the words that carry a lane
+    // answer back to a branch decide whether a loop ever ends at all.
+    fixture.load(&.{
+        rv.lui(.x1, windowHigh()),
+        rv.addi(.x2, .x0, 0),
+        rv.sw(.x2, .x1, 0),
+        rv.addi(.x2, .x0, 0),
+        rv.sw(.x2, .x1, 4),
+        rv.addi(.x2, .x0, 5),
+        rv.sw(.x2, .x1, 8),
+        rv.addi(.x2, .x0, 0),
+        rv.sw(.x2, .x1, 12),
+        vle32(1, 1),
+
+        // Every lane ored together, into lane zero.
+        opmvv(0x0a, 2, 1, 0),
+        rv.addi(.x3, .x1, 64),
+        vse32(2, 3),
+        // Lane zero to a scalar register.
+        opmvv(0x10, 6, 1, 0),
+        rv.sw(.x6, .x1, 80),
+        // Which lanes are not zero, then the first of them and how many.
+        opivv(0x19, 0, 1, 3, true),
+        opmvv(0x10, 7, 0, 17),
+        rv.sw(.x7, .x1, 84),
+        opmvv(0x10, 8, 0, 16),
+        rv.sw(.x8, .x1, 88),
+        encode.ebreak,
+    });
+    fixture.launch(0);
+    try fixture.settle();
+
+    try std.testing.expectEqual(@as(u64, 0), fixture.jit.refused);
+    // Five is the only lane that holds anything, so the or across the lanes is five and lane zero
+    // on its own is nothing.
+    try std.testing.expectEqual(@as(u32, 5), fixture.word(16));
+    try std.testing.expectEqual(@as(u32, 0), fixture.word(20));
+    // The first lane that differs from lane three, which holds zero, is lane two, and it is the
+    // only one.
+    try std.testing.expectEqual(@as(u32, 2), fixture.word(21));
+    try std.testing.expectEqual(@as(u32, 1), fixture.word(22));
+}
 test "a float compare writes a mask, and a NaN is in no relation at all" {
     var fixture: Fixture = .{ .gpa = std.testing.allocator };
     try fixture.open();
