@@ -54,6 +54,9 @@ const Offer = struct {
     /// offer that was taken back would otherwise resolve into whatever took the slot, which is the one
     /// way a guest could reach a directory nobody offered it.
     generation: u32 = 0,
+    /// The directory itself, held open once it is first needed. Every name under it is reached by
+    /// walking down from this one, a component at a time and never through a symlink.
+    root: ?std.Io.Dir = null,
 };
 
 /// One file or directory the guest has been told about, by the path it is at. A path rather than a
@@ -218,6 +221,8 @@ pub fn offer(self: *Export, name: []const u8, at: []const u8, writable: bool) Er
         const one = &self.offers[which];
         const moved = try self.gpa.dupe(u8, at);
         self.gpa.free(one.at);
+        if (one.root) |dir| dir.close(self.io);
+        one.root = null;
         one.at = moved;
         one.writable = writable;
         return;
@@ -257,6 +262,7 @@ pub fn withdraw(self: *Export, name: []const u8) void {
     const one = &self.offers[which];
     self.gpa.free(one.name);
     self.gpa.free(one.at);
+    if (one.root) |dir| dir.close(self.io);
     // The generation stays with the slot rather than being reset, so a node from this offer resolves
     // to nothing even after the slot is used again.
     one.* = .{ .generation = one.generation };
@@ -275,6 +281,7 @@ pub fn deinit(self: *Export) void {
         if (!each.used) continue;
         self.gpa.free(each.name);
         self.gpa.free(each.at);
+        if (each.root) |dir| dir.close(self.io);
         each.* = .{};
     }
     for (self.nodes.items[1..]) |each| self.gpa.free(each.path);
@@ -374,19 +381,12 @@ fn statfs(self: *Export, into: []u8, head: wire.Header) usize {
     const room = into[wire.Answer.size..];
     // Whichever share the question was about, or the first one offered when it was about the mount
     // itself, which is not anywhere on this machine and has no room of its own.
-    var path_room: [4096]u8 = undefined;
-    var about: ?[]const u8 = self.pathOf(head.nodeid, null, &path_room);
-    if (about == null) {
-        for (&self.offers) |*each| {
-            if (each.used) {
-                about = each.at;
-                break;
-            }
-        }
+    var known = head.nodeid != 1 and self.nodeAt(head.nodeid) != null;
+    if (!known) {
+        for (&self.offers) |*each| known = known or each.used;
     }
-    const where = about orelse return wire.Answer.write(into, head.unique, 0, wire.Statfs.writeOut(room, 0, 0, 0));
+    if (!known) return wire.Answer.write(into, head.unique, 0, wire.Statfs.writeOut(room, 0, 0, 0));
 
-    _ = where;
     return wire.Answer.write(into, head.unique, 0, wire.Statfs.writeOut(
         room,
         room_blocks,
@@ -432,37 +432,73 @@ fn nameIsSafe(name: []const u8) bool {
     return true;
 }
 
-/// Where a node really is on this machine, into a buffer the caller owns.
+/// Where a node really is: a directory held open and the one name in it.
+const Spot = struct {
+    dir: std.Io.Dir,
+    leaf: []const u8,
+    /// Whether `dir` was opened for this and has to be closed.
+    held: bool,
+
+    fn close(self: Spot, io: std.Io) void {
+        if (self.held) self.dir.close(io);
+    }
+};
+
+/// The directory an offer holds, opened the first time it is needed.
+fn rootOf(self: *Export, index: u32) ?std.Io.Dir {
+    const one = &self.offers[index];
+    if (one.root) |dir| return dir;
+    const dir = std.Io.Dir.openDirAbsolute(self.io, one.at, .{}) catch return null;
+    one.root = dir;
+    return dir;
+}
+
+/// Where a node is, reached from the offer's own directory one component at a time. Each component
+/// is opened without following a symlink, so a link anywhere above the last name is a name that does
+/// not resolve. The last name is left to the caller, who opens it the same way.
 ///
-/// Null for the directory the guest mounted, which is nowhere on this machine, and for a node whose
-/// offer has been taken back: a name that was withdrawn resolves to nothing rather than to whatever
-/// took its place in the table.
-fn pathOf(self: *Export, nodeid: u64, extra: ?[]const u8, into: []u8) ?[]const u8 {
+/// `into` holds the path under the offer, and the name in the result points into it. Null for the
+/// directory the guest mounted, which is nowhere on this machine, and for a node whose offer has been
+/// taken back: a name that was withdrawn resolves to nothing rather than to whatever took its place
+/// in the table.
+fn spotOf(self: *Export, nodeid: u64, extra: ?[]const u8, into: []u8) ?Spot {
     if (nodeid == 1) return null;
     const node = (self.nodeAt(nodeid) orelse return null).*;
     if (node.offer >= self.offers.len) return null;
     const offered = self.offers[node.offer];
     if (!offered.used or offered.generation != node.generation) return null;
 
-    var at: usize = 0;
-    if (offered.at.len + 2 > into.len) return null;
-    @memcpy(into[0..offered.at.len], offered.at);
-    at = offered.at.len;
-    if (node.path.len > 0) {
-        if (at + 1 + node.path.len >= into.len) return null;
-        into[at] = '/';
-        at += 1;
-        @memcpy(into[at..][0..node.path.len], node.path);
-        at += node.path.len;
-    }
+    if (node.path.len > into.len) return null;
+    @memcpy(into[0..node.path.len], node.path);
+    var at = node.path.len;
     if (extra) |name| {
-        if (at + 1 + name.len >= into.len) return null;
-        into[at] = '/';
-        at += 1;
-        @memcpy(into[at..][0..name.len], name);
-        at += name.len;
+        const slash: usize = if (at > 0) 1 else 0;
+        if (at + slash + name.len > into.len) return null;
+        if (slash == 1) into[at] = '/';
+        @memcpy(into[at + slash ..][0..name.len], name);
+        at += slash + name.len;
     }
-    return into[0..at];
+
+    var dir = self.rootOf(node.offer) orelse return null;
+    const whole = into[0..at];
+    if (whole.len == 0) return .{ .dir = dir, .leaf = ".", .held = false };
+
+    const cut = std.mem.lastIndexOfScalar(u8, whole, '/');
+    const parent = if (cut) |index| whole[0..index] else whole[0..0];
+    const leaf = if (cut) |index| whole[index + 1 ..] else whole;
+    var held = false;
+    var parts = std.mem.splitScalar(u8, parent, '/');
+    while (parent.len > 0) {
+        const part = parts.next() orelse break;
+        const below = dir.openDir(self.io, part, .{ .follow_symlinks = false }) catch {
+            if (held) dir.close(self.io);
+            return null;
+        };
+        if (held) dir.close(self.io);
+        dir = below;
+        held = true;
+    }
+    return .{ .dir = dir, .leaf = leaf, .held = held };
 }
 
 /// Whether the guest may change what is under a node.
@@ -503,8 +539,8 @@ fn joinUnder(self: *Export, nodeid: u64, name: []const u8) Error![]u8 {
 /// reported read only in a writable offer is a share the guest cannot write
 /// whatever the mount says: a workspace offered writable answered `0444` on every
 /// file, and a build in there could not open its own cache directory.
-fn attrOf(self: *Export, path: []const u8, writable: bool) ?wire.Attr {
-    const about = std.Io.Dir.cwd().statFile(self.io, path, .{ .follow_symlinks = false }) catch return null;
+fn attrOf(self: *Export, dir: std.Io.Dir, leaf: []const u8, writable: bool) ?wire.Attr {
+    const about = dir.statFile(self.io, leaf, .{ .follow_symlinks = false }) catch return null;
 
     // The type bits, which the kernel reads to know what it is looking at.
     const kind: u32 = switch (about.kind) {
@@ -652,9 +688,10 @@ fn lookup(self: *Export, into: []u8, head: wire.Header, body: []const u8) usize 
             self.gpa.free(empty);
             return self.refuse(into, head, wire.err.nomem);
         };
-        const path = self.pathOf(nodeid, null, &room) orelse
+        const spot = self.spotOf(nodeid, null, &room) orelse
             return self.refuse(into, head, wire.err.noent);
-        const attr = self.attrOf(path, self.mayWrite(nodeid)) orelse
+        defer spot.close(self.io);
+        const attr = self.attrOf(spot.dir, spot.leaf, self.mayWrite(nodeid)) orelse
             return self.refuse(into, head, wire.err.noent);
         self.looked_up += 1;
         return wire.Answer.write(into, head.unique, 0, wire.Entry.writeBriefly(
@@ -665,10 +702,11 @@ fn lookup(self: *Export, into: []u8, head: wire.Header, body: []const u8) usize 
     }
 
     var room: [4096]u8 = undefined;
-    const path = self.pathOf(head.nodeid, name, &room) orelse
+    const spot = self.spotOf(head.nodeid, name, &room) orelse
         return self.refuse(into, head, wire.err.noent);
+    defer spot.close(self.io);
     // A name inherits the offer of the directory holding it, so the parent answers this.
-    const attr = self.attrOf(path, self.mayWrite(head.nodeid)) orelse
+    const attr = self.attrOf(spot.dir, spot.leaf, self.mayWrite(head.nodeid)) orelse
         return self.refuse(into, head, wire.err.noent);
 
     const node = (self.nodeAt(head.nodeid) orelse return self.refuse(into, head, wire.err.noent)).*;
@@ -688,20 +726,22 @@ fn getattr(self: *Export, into: []u8, head: wire.Header) usize {
         return wire.Answer.write(into, head.unique, 0, wire.AttrAnswer.write(into[wire.Answer.size..], self.rootAttr()));
     }
     var room: [4096]u8 = undefined;
-    const path = self.pathOf(head.nodeid, null, &room) orelse
+    const spot = self.spotOf(head.nodeid, null, &room) orelse
         return self.refuse(into, head, wire.err.noent);
-    const attr = self.attrOf(path, self.mayWrite(head.nodeid)) orelse
+    defer spot.close(self.io);
+    const attr = self.attrOf(spot.dir, spot.leaf, self.mayWrite(head.nodeid)) orelse
         return self.refuse(into, head, wire.err.noent);
     return wire.Answer.write(into, head.unique, 0, wire.AttrAnswer.write(into[wire.Answer.size..], attr));
 }
 
 fn readlink(self: *Export, into: []u8, head: wire.Header) usize {
     var room: [4096]u8 = undefined;
-    const path = self.pathOf(head.nodeid, null, &room) orelse
+    const spot = self.spotOf(head.nodeid, null, &room) orelse
         return self.refuse(into, head, wire.err.noent);
+    defer spot.close(self.io);
 
     const answer_room = into[wire.Answer.size..];
-    const got = std.Io.Dir.cwd().readLink(self.io, path, answer_room) catch
+    const got = spot.dir.readLink(self.io, spot.leaf, answer_room) catch
         return self.refuse(into, head, wire.err.invalid);
     return wire.Answer.write(into, head.unique, 0, got);
 }
@@ -729,15 +769,16 @@ fn open(self: *Export, into: []u8, head: wire.Header, body: []const u8, director
     }
 
     var room: [4096]u8 = undefined;
-    const path = self.pathOf(head.nodeid, null, &room) orelse
+    const spot = self.spotOf(head.nodeid, null, &room) orelse
         return self.refuse(into, head, wire.err.noent);
+    defer spot.close(self.io);
 
     const slot = self.freeHandle() orelse return self.refuse(into, head, wire.err.nfile);
 
     // A directory is read by name when the read arrives, so nothing is opened for one here beyond
     // saying that it is one. A file is opened read only and stays open until the guest lets go.
     if (directory) {
-        const opened = std.Io.Dir.openDirAbsolute(self.io, path, .{ .iterate = true }) catch |failure|
+        const opened = spot.dir.openDir(self.io, spot.leaf, .{ .iterate = true, .follow_symlinks = false }) catch |failure|
             return self.refuse(into, head, wire.errnoFor(failure));
         slot[0].* = .{ .open = null, .directory = true, .walking = opened };
         slot[0].walker = opened.iterate();
@@ -745,8 +786,9 @@ fn open(self: *Export, into: []u8, head: wire.Header, body: []const u8, director
         return wire.Answer.write(into, head.unique, 0, wire.Open.writeOut(into[wire.Answer.size..], slot[1] + 1));
     }
 
-    const file = std.Io.Dir.openFileAbsolute(self.io, path, .{
+    const file = spot.dir.openFile(self.io, spot.leaf, .{
         .mode = if (writing) .read_write else .read_only,
+        .follow_symlinks = false,
     }) catch |failure| return self.refuse(into, head, wire.errnoFor(failure));
     slot[0].* = .{
         .open = file,
@@ -822,19 +864,32 @@ fn create(self: *Export, into: []u8, head: wire.Header, body: []const u8) usize 
     }
 
     var room: [4096]u8 = undefined;
-    const path = self.pathOf(head.nodeid, asked.name, &room) orelse
+    const spot = self.spotOf(head.nodeid, asked.name, &room) orelse
         return self.refuse(into, head, wire.err.noent);
+    defer spot.close(self.io);
 
     const slot = self.freeHandle() orelse return self.refuse(into, head, wire.err.nfile);
 
     // Whether it is truncated is the guest's to say: a program that opens for appending means to
     // keep what is there.
     const truncating = asked.flags & 0o1000 != 0;
-    const file = std.Io.Dir.createFileAbsolute(self.io, path, .{
-        .read = true,
-        .truncate = truncating,
-    }) catch |failure| return self.refuse(into, head, wire.errnoFor(failure));
-    const attr = self.attrOf(path, self.mayWrite(head.nodeid)) orelse {
+    // An existing name is opened without following a link, and a new one is made exclusively, which
+    // never follows one either. Creating with the plain call would follow a link in the last place.
+    const file = spot.dir.openFile(self.io, spot.leaf, .{
+        .mode = .read_write,
+        .follow_symlinks = false,
+    }) catch |opening| made: switch (opening) {
+        error.FileNotFound => break :made spot.dir.createFile(self.io, spot.leaf, .{
+            .read = true,
+            .exclusive = true,
+        }) catch |failure| return self.refuse(into, head, wire.errnoFor(failure)),
+        else => return self.refuse(into, head, wire.errnoFor(opening)),
+    };
+    if (truncating) file.setLength(self.io, 0) catch |failure| {
+        file.close(self.io);
+        return self.refuse(into, head, wire.errnoFor(failure));
+    };
+    const attr = self.attrOf(spot.dir, spot.leaf, self.mayWrite(head.nodeid)) orelse {
         file.close(self.io);
         return self.refuse(into, head, wire.err.io);
     };
@@ -869,8 +924,9 @@ fn setattr(self: *Export, into: []u8, head: wire.Header, body: []const u8) usize
     const asked = wire.SetAttr.parse(body) orelse return self.refuse(into, head, wire.err.invalid);
 
     var room: [4096]u8 = undefined;
-    const path = self.pathOf(head.nodeid, null, &room) orelse
+    const spot = self.spotOf(head.nodeid, null, &room) orelse
         return self.refuse(into, head, wire.err.noent);
+    defer spot.close(self.io);
 
     if (asked.valid & wire.SetAttr.wants_size != 0) {
         // Through a handle when the guest gave one, because the file may have been taken away by
@@ -881,7 +937,7 @@ fn setattr(self: *Export, into: []u8, head: wire.Header, body: []const u8) usize
                     return self.refuse(into, head, wire.err.io);
             }
         } else {
-            const file = std.Io.Dir.openFileAbsolute(self.io, path, .{ .mode = .write_only }) catch |failure|
+            const file = spot.dir.openFile(self.io, spot.leaf, .{ .mode = .write_only, .follow_symlinks = false }) catch |failure|
                 return self.refuse(into, head, wire.errnoFor(failure));
             defer file.close(self.io);
             file.setLength(self.io, asked.size) catch |failure|
@@ -891,7 +947,7 @@ fn setattr(self: *Export, into: []u8, head: wire.Header, body: []const u8) usize
     // The times. A build system compares them to decide what to rebuild, so keeping the old ones and
     // reporting success is how a cache becomes wrong rather than slow.
     if (asked.valid & (wire.SetAttr.wants_atime | wire.SetAttr.wants_mtime) != 0) {
-        const file = std.Io.Dir.openFileAbsolute(self.io, path, .{}) catch |failure|
+        const file = spot.dir.openFile(self.io, spot.leaf, .{ .follow_symlinks = false }) catch |failure|
             return self.refuse(into, head, wire.errnoFor(failure));
         defer file.close(self.io);
         file.setTimestamps(self.io, .{
@@ -910,14 +966,14 @@ fn setattr(self: *Export, into: []u8, head: wire.Header, body: []const u8) usize
         }) catch return self.refuse(into, head, wire.err.io);
     }
     if (asked.valid & wire.SetAttr.wants_mode != 0) {
-        const file = std.Io.Dir.openFileAbsolute(self.io, path, .{}) catch |failure|
+        const file = spot.dir.openFile(self.io, spot.leaf, .{ .follow_symlinks = false }) catch |failure|
             return self.refuse(into, head, wire.errnoFor(failure));
         defer file.close(self.io);
         // Only the bits that say who may read and write, because that is all a mode means here.
         file.setPermissions(self.io, @fromBackingInt(@intCast(asked.mode & 0o777))) catch {};
     }
 
-    const attr = self.attrOf(path, self.mayWrite(head.nodeid)) orelse
+    const attr = self.attrOf(spot.dir, spot.leaf, self.mayWrite(head.nodeid)) orelse
         return self.refuse(into, head, wire.err.noent);
     return wire.Answer.write(into, head.unique, 0, wire.AttrAnswer.write(into[wire.Answer.size..], attr));
 }
@@ -938,12 +994,13 @@ fn makeDirectory(self: *Export, into: []u8, head: wire.Header, body: []const u8)
     }
 
     var room: [4096]u8 = undefined;
-    const path = self.pathOf(head.nodeid, asked.name, &room) orelse
+    const spot = self.spotOf(head.nodeid, asked.name, &room) orelse
         return self.refuse(into, head, wire.err.noent);
-    std.Io.Dir.createDirAbsolute(self.io, path, @fromBackingInt(@intCast(asked.mode & 0o777))) catch |failure|
+    defer spot.close(self.io);
+    spot.dir.createDir(self.io, spot.leaf, @fromBackingInt(@intCast(asked.mode & 0o777))) catch |failure|
         return self.refuse(into, head, wire.errnoFor(failure));
 
-    const attr = self.attrOf(path, self.mayWrite(head.nodeid)) orelse
+    const attr = self.attrOf(spot.dir, spot.leaf, self.mayWrite(head.nodeid)) orelse
         return self.refuse(into, head, wire.err.io);
     const node = (self.nodeAt(head.nodeid) orelse return self.refuse(into, head, wire.err.noent)).*;
     const under = self.joinUnder(head.nodeid, asked.name) catch
@@ -965,13 +1022,14 @@ fn remove(self: *Export, into: []u8, head: wire.Header, body: []const u8, direct
     }
 
     var room: [4096]u8 = undefined;
-    const path = self.pathOf(head.nodeid, name, &room) orelse
+    const spot = self.spotOf(head.nodeid, name, &room) orelse
         return self.refuse(into, head, wire.err.noent);
+    defer spot.close(self.io);
     if (directory) {
-        std.Io.Dir.deleteDirAbsolute(self.io, path) catch |failure|
+        spot.dir.deleteDir(self.io, spot.leaf) catch |failure|
             return self.refuse(into, head, wire.errnoFor(failure));
     } else {
-        std.Io.Dir.cwd().deleteFile(self.io, path) catch |failure|
+        spot.dir.deleteFile(self.io, spot.leaf) catch |failure|
             return self.refuse(into, head, wire.errnoFor(failure));
     }
 
@@ -1005,10 +1063,12 @@ fn rename(self: *Export, into: []u8, head: wire.Header, body: []const u8, wide: 
 
     var from_room: [4096]u8 = undefined;
     var to_room: [4096]u8 = undefined;
-    const from = self.pathOf(head.nodeid, asked.from, &from_room) orelse
+    const from = self.spotOf(head.nodeid, asked.from, &from_room) orelse
         return self.refuse(into, head, wire.err.noent);
-    const to = self.pathOf(asked.into_nodeid, asked.to, &to_room) orelse
+    defer from.close(self.io);
+    const to = self.spotOf(asked.into_nodeid, asked.to, &to_room) orelse
         return self.refuse(into, head, wire.err.noent);
+    defer to.close(self.io);
 
     // Where the two names are under the share, which is what the nodes are keyed by.
     const was = self.joinUnder(head.nodeid, asked.from) catch
@@ -1018,7 +1078,7 @@ fn rename(self: *Export, into: []u8, head: wire.Header, body: []const u8, wide: 
         return self.refuse(into, head, wire.err.nomem);
     defer self.gpa.free(now);
 
-    std.Io.Dir.renameAbsolute(from, to, self.io) catch |failure|
+    from.dir.rename(from.leaf, to.dir, to.leaf, self.io) catch |failure|
         return self.refuse(into, head, wire.errnoFor(failure));
 
     // The guest keeps the numbers it holds across a move, because the files are the same files. This
@@ -1109,15 +1169,16 @@ fn makeLink(self: *Export, into: []u8, head: wire.Header, body: []const u8) usiz
     }
 
     var room: [4096]u8 = undefined;
-    const path = self.pathOf(head.nodeid, name, &room) orelse
+    const spot = self.spotOf(head.nodeid, name, &room) orelse
         return self.refuse(into, head, wire.err.noent);
+    defer spot.close(self.io);
     // What it points at is written down as the guest gave it and never resolved here. A link out of
     // the share is the guest's own to follow inside its own mount, where it means nothing. Never
     // `symLinkAbsolute`: it asserts the target is absolute, and most of a package's links are not.
-    std.Io.Dir.cwd().symLink(self.io, points_at, path, .{}) catch |failure|
+    spot.dir.symLink(self.io, points_at, spot.leaf, .{}) catch |failure|
         return self.refuse(into, head, wire.errnoFor(failure));
 
-    const attr = self.attrOf(path, self.mayWrite(head.nodeid)) orelse
+    const attr = self.attrOf(spot.dir, spot.leaf, self.mayWrite(head.nodeid)) orelse
         return self.refuse(into, head, wire.err.io);
     const node = (self.nodeAt(head.nodeid) orelse return self.refuse(into, head, wire.err.noent)).*;
     const under = self.joinUnder(head.nodeid, name) catch
@@ -1149,15 +1210,17 @@ fn makeHardLink(self: *Export, into: []u8, head: wire.Header, body: []const u8) 
 
     var from_room: [4096]u8 = undefined;
     var to_room: [4096]u8 = undefined;
-    const from = self.pathOf(existing, null, &from_room) orelse
+    const from = self.spotOf(existing, null, &from_room) orelse
         return self.refuse(into, head, wire.err.noent);
-    const to = self.pathOf(head.nodeid, name, &to_room) orelse
+    defer from.close(self.io);
+    const to = self.spotOf(head.nodeid, name, &to_room) orelse
         return self.refuse(into, head, wire.err.noent);
+    defer to.close(self.io);
 
-    std.Io.Dir.cwd().hardLink(from, .cwd(), to, self.io, .{}) catch |failure|
+    from.dir.hardLink(from.leaf, to.dir, to.leaf, self.io, .{}) catch |failure|
         return self.refuse(into, head, wire.errnoFor(failure));
 
-    const attr = self.attrOf(to, self.mayWrite(head.nodeid)) orelse
+    const attr = self.attrOf(to.dir, to.leaf, self.mayWrite(head.nodeid)) orelse
         return self.refuse(into, head, wire.err.io);
     const under = self.joinUnder(head.nodeid, name) catch
         return self.refuse(into, head, wire.err.nomem);
@@ -1237,8 +1300,9 @@ fn listOffers(self: *Export, into: []u8, head: wire.Header, asked: wire.Read) us
             self.gpa.free(empty);
             break;
         };
-        const path = self.pathOf(nodeid, null, &room) orelse continue;
-        const attr = self.attrOf(path, self.mayWrite(nodeid)) orelse continue;
+        const spot = self.spotOf(nodeid, null, &room) orelse continue;
+        defer spot.close(self.io);
+        const attr = self.attrOf(spot.dir, spot.leaf, self.mayWrite(nodeid)) orelse continue;
         filled += wire.DirEntry.write(answer_room[filled..], nodeid, attr, index, each.name);
         self.named += 1;
     }
@@ -1274,7 +1338,8 @@ fn readdir(self: *Export, into: []u8, head: wire.Header, body: []const u8) usize
     // soon as a slot has been used twice, and a pointer would not survive the table growing below.
     const under_offer = (self.nodeAt(head.nodeid) orelse return self.refuse(into, head, wire.err.noent)).offer;
 
-    var room: [4096]u8 = undefined;
+    // Names are read from the directory this handle holds, so no path is walked for them.
+    const listing = held.walking orelse return self.refuseAt(into, head, wire.err.badf, 2);
     const answer_room = into[wire.Answer.size..];
     const wanted = @min(@as(usize, asked.bytes), answer_room.len);
     var filled: usize = 0;
@@ -1293,11 +1358,7 @@ fn readdir(self: *Export, into: []u8, head: wire.Header, body: []const u8) usize
         // No room for it: it stays waiting and goes out at the front of the next answer.
         if (filled + wire.DirEntry.roomFor(name) > wanted) break;
 
-        const path = self.pathOf(head.nodeid, name, &room) orelse {
-            held.waiting_len = 0;
-            continue;
-        };
-        const attr = self.attrOf(path, self.mayWrite(head.nodeid)) orelse {
+        const attr = self.attrOf(listing, name, self.mayWrite(head.nodeid)) orelse {
             held.waiting_len = 0;
             continue;
         };
@@ -1391,6 +1452,89 @@ const Bench = struct {
         self.gpa.destroy(self.threaded);
     }
 };
+
+test "a lookup through a link node does not reach what the link points at" {
+    const gpa = std.testing.allocator;
+    var bench = try Bench.open(gpa);
+    defer bench.close();
+    var outside = try Bench.open(gpa);
+    defer outside.close();
+
+    var name: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const cwd: std.Io.Dir = .cwd();
+    try cwd.symLink(bench.io, outside.at, std.fmt.bufPrint(&name, "{s}/escape", .{bench.at}) catch unreachable, .{ .is_directory = true });
+
+    var offered = try Export.init(gpa, bench.io);
+    defer offered.deinit();
+    try offered.offer("store", bench.at, false);
+
+    var request: [512]u8 = undefined;
+    var answered: [4096]u8 = undefined;
+    const root = try nodeOf(&offered, "store", &request, &answered);
+
+    var wrote = offered.answer(ask(&request, .lookup, root, "escape\x00"), &answered);
+    const link = std.mem.readInt(u64, answered[wire.Answer.size..][0..8], .little);
+    try std.testing.expectEqual(@as(?i32, null), refusalIn(answered[0..wrote]));
+
+    // "hello" exists in the other directory and not in the link's own listing.
+    wrote = offered.answer(ask(&request, .lookup, link, "hello\x00"), &answered);
+    try std.testing.expect(refusalIn(answered[0..wrote]) != null);
+}
+
+test "a link node is seen and read as a link and is not opened or walked through" {
+    const gpa = std.testing.allocator;
+    var bench = try Bench.open(gpa);
+    defer bench.close();
+    var offered = try Export.init(gpa, bench.io);
+    defer offered.deinit();
+    try offered.offer("store", bench.at, true);
+
+    var request: [512]u8 = undefined;
+    var answered: [4096]u8 = undefined;
+    const root = try nodeOf(&offered, "store", &request, &answered);
+
+    var wrote = offered.answer(ask(&request, .lookup, root, "link\x00"), &answered);
+    try std.testing.expectEqual(@as(?i32, null), refusalIn(answered[0..wrote]));
+    const link = std.mem.readInt(u64, answered[wire.Answer.size..][0..8], .little);
+
+    wrote = offered.answer(ask(&request, .readlink, link, &.{}), &answered);
+    try std.testing.expectEqual(@as(?i32, null), refusalIn(answered[0..wrote]));
+    try std.testing.expectEqualSlices(u8, "hello", answered[wire.Answer.size..wrote]);
+
+    // The kernel resolves "link" itself and asks for "hello". This end never follows it.
+    const open_in: [8]u8 = @splat(0);
+    wrote = offered.answer(ask(&request, .open, link, &open_in), &answered);
+    try std.testing.expect(refusalIn(answered[0..wrote]) != null);
+    wrote = offered.answer(ask(&request, .lookup, root, "hello\x00"), &answered);
+    try std.testing.expectEqual(@as(?i32, null), refusalIn(answered[0..wrote]));
+}
+
+test "a name made through a link directory in a writable share lands nowhere" {
+    const gpa = std.testing.allocator;
+    var bench = try Bench.open(gpa);
+    defer bench.close();
+    var outside = try Bench.open(gpa);
+    defer outside.close();
+    var name: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const cwd: std.Io.Dir = .cwd();
+    try cwd.symLink(bench.io, outside.at, std.fmt.bufPrint(&name, "{s}/escape", .{bench.at}) catch unreachable, .{ .is_directory = true });
+
+    var offered = try Export.init(gpa, bench.io);
+    defer offered.deinit();
+    try offered.offer("store", bench.at, true);
+
+    var request: [512]u8 = undefined;
+    var answered: [4096]u8 = undefined;
+    const root = try nodeOf(&offered, "store", &request, &answered);
+    var wrote = offered.answer(ask(&request, .lookup, root, "escape\x00"), &answered);
+    const link = std.mem.readInt(u64, answered[wire.Answer.size..][0..8], .little);
+
+    var make: [16 + 8]u8 = @splat(0);
+    @memcpy(make[8..][0..4], "evil");
+    wrote = offered.answer(ask(&request, .mkdir, link, &make), &answered);
+    try std.testing.expect(refusalIn(answered[0..wrote]) != null);
+    try std.testing.expectError(error.FileNotFound, cwd.statFile(bench.io, std.fmt.bufPrint(&name, "{s}/evil", .{outside.at}) catch unreachable, .{}));
+}
 
 test "a guest looks a name up and reads what is there" {
     const gpa = std.testing.allocator;
