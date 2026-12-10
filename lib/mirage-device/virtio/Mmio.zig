@@ -12,6 +12,7 @@ const std = @import("std");
 const testing = @import("mirage-testing");
 const Bus = @import("../Bus.zig");
 const Queue = @import("Queue.zig");
+const GuestMemory = @import("mirage-memory").GuestMemory;
 
 const Mmio = @This();
 
@@ -485,4 +486,26 @@ test "a device with no shared memory region says so rather than offering an empt
     bus.write(0x0a00_0000 + 0x0ac, .word, 0);
     try testing.expectEqual(@as(u64, 0xffff_ffff), bus.read(0x0a00_0000 + 0x0b0, .word));
     try testing.expectEqual(@as(u64, 0xffff_ffff), bus.read(0x0a00_0000 + 0x0b4, .word));
+}
+
+test "a queue made ready with no size is refused and does not panic" {
+    var capacity: [8]u8 = @splat(0);
+    var queues = [_]Queue{ blank, blank };
+    var mmio = fixture(&capacity, &queues);
+    var devices = [_]Bus.Device{mmio.device(base)};
+    var bus: Bus = .{ .devices = &devices };
+
+    var bytes: [4096]u8 = @splat(0);
+    var regions = [_]GuestMemory.Region{.{ .gpa = 0x4000_0000, .len = bytes.len, .backing = .{ .shared = &bytes } }};
+    var memory: GuestMemory = .{ .regions = &regions };
+
+    // The driver never writes queue_num, then marks the queue ready and publishes one head.
+    bus.write(base + 0x080, .word, 0x4000_0000);
+    bus.write(base + 0x090, .word, 0x4000_0100);
+    bus.write(base + 0x0a0, .word, 0x4000_0200);
+    bus.write(base + 0x044, .word, 1);
+    std.mem.writeInt(u16, bytes[0x102..][0..2], 1, .little);
+
+    try std.testing.expect(queues[0].ready);
+    try testing.expectError(error.BadDescriptor, queues[0].next(&memory));
 }

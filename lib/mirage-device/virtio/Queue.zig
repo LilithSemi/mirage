@@ -82,6 +82,7 @@ pub fn descriptorAt(self: *const Queue, memory: *const GuestMemory, index: u16) 
 
 /// The head of the next chain the driver published, or nothing.
 pub fn next(self: *Queue, memory: *GuestMemory) Error!?u16 {
+    if (self.size == 0) return Error.BadDescriptor;
     const published = try readU16(memory, self.available + 2);
     if (published == self.last_available) return null;
 

@@ -539,8 +539,8 @@ pub const Rename = struct {
         const head_size: usize = if (wide) 16 else in_size;
         if (body.len < head_size + 2) return null;
         const from = std.mem.sliceTo(body[head_size..], 0);
+        if (head_size + from.len + 1 >= body.len) return null;
         const rest = body[head_size + from.len + 1 ..];
-        if (rest.len == 0) return null;
         return .{
             .into_nodeid = std.mem.readInt(u64, body[0..8], .little),
             .from = from,
@@ -615,4 +615,10 @@ test "a rename names both ends" {
     try std.testing.expectEqualSlices(u8, "old", said.from);
     try std.testing.expectEqualSlices(u8, "new", said.to);
     try std.testing.expectEqual(@as(u64, 1), said.into_nodeid);
+}
+
+test "a rename with no terminator is refused and does not panic" {
+    var body: [8 + 4]u8 = @splat('a');
+    @memset(body[0..8], 0);
+    try std.testing.expectEqual(@as(?Rename, null), Rename.parse(&body, false));
 }

@@ -313,6 +313,7 @@ pub fn answer(self: *Export, request: []const u8, into: []u8) usize {
         return 0;
     }
     const room = into[wire.Answer.size..];
+    if (room.len < fixedPayload(head.op)) return self.refuse(into, head, wire.err.range);
 
     return switch (head.op) {
         .init => blk: {
@@ -393,6 +394,20 @@ fn statfs(self: *Export, into: []u8, head: wire.Header) usize {
         // Files known about, which is a real number, and the same again as room for more.
         self.nodes.items.len * 2,
     ));
+}
+
+/// How much room an answer needs for the part of it that has a fixed size.
+fn fixedPayload(op: wire.Op) usize {
+    return switch (op) {
+        .init => wire.Init.out_size,
+        .lookup, .mkdir, .symlink, .link => wire.Entry.size,
+        .create => wire.Entry.size + wire.Open.out_size,
+        .getattr, .setattr => wire.AttrAnswer.size,
+        .open, .opendir => wire.Open.out_size,
+        .statfs => wire.Statfs.out_size,
+        .write => 8,
+        else => 0,
+    };
 }
 
 fn refuse(self: *Export, into: []u8, head: wire.Header, code: i32) usize {
@@ -2726,4 +2741,20 @@ test "a name moved onto one the guest has already asked about holds on to nothin
     var room: [160]u8 = undefined;
     const moved = try std.fmt.bufPrint(&room, "{s}/onto", .{bench.at});
     _ = try std.Io.Dir.cwd().statFile(bench.io, moved, .{});
+}
+
+test "an answer room of sixteen bytes is refused and does not panic" {
+    const gpa = std.testing.allocator;
+    var bench = try Bench.open(gpa);
+    defer bench.close();
+    var offered = try Export.init(gpa, bench.io);
+    defer offered.deinit();
+
+    var request: [512]u8 = undefined;
+    var answered: [wire.Answer.size]u8 = undefined;
+    var start: [wire.Init.in_size]u8 = @splat(0);
+    std.mem.writeInt(u32, start[0..4], wire.major, .little);
+    std.mem.writeInt(u32, start[4..8], 41, .little);
+    const wrote = offered.answer(ask(&request, .init, 1, &start), &answered);
+    try std.testing.expect(wrote == 0 or refusalIn(answered[0..wrote]) != null);
 }
