@@ -64,13 +64,17 @@ fn address(path: []const u8) Error!Address {
 
 /// Bind a path and listen on it. A path left behind by a session that died is not a session, so
 /// it goes: a bind onto it would fail and the guest would never come up.
-pub fn hold(path: []const u8) Error!posix.fd_t {
+pub fn hold(io: std.Io, path: []const u8) Error!posix.fd_t {
     const at = try address(path);
     const fd = try stream();
     errdefer close(fd);
 
     forget(path);
     if (posix.errno(system.bind(fd, @ptrCast(&at.raw), at.len)) != .SUCCESS) return Error.Refused;
+    std.Io.Dir.cwd().setFilePermissions(io, path, .fromMode(0o600), .{ .follow_symlinks = false }) catch {
+        forget(path);
+        return Error.Refused;
+    };
     if (posix.errno(system.listen(fd, 1)) != .SUCCESS) return Error.Refused;
     return fd;
 }
@@ -157,5 +161,5 @@ test "a pair carries bytes and says when an end has gone" {
 
 test "a path longer than an address holds is refused before anything opens" {
     var long: [256]u8 = @splat('x');
-    try std.testing.expectError(Error.PathTooLong, hold(&long));
+    try std.testing.expectError(Error.PathTooLong, hold(std.testing.io, &long));
 }

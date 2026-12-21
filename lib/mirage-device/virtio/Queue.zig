@@ -49,6 +49,10 @@ ready: bool = false,
 /// How far into the available ring this device has read.
 last_available: u16 = 0,
 
+fn address(base_address: u64, offset: u64) Error!u64 {
+    return std.math.add(u64, base_address, offset) catch error.BadDescriptor;
+}
+
 fn readU16(memory: *const GuestMemory, at: u64) Error!u16 {
     var bytes: [2]u8 = undefined;
     try memory.read(at, &bytes);
@@ -71,7 +75,7 @@ pub fn descriptorAt(self: *const Queue, memory: *const GuestMemory, index: u16) 
     if (index >= self.size) return Error.BadDescriptor;
 
     var bytes: [@sizeOf(Descriptor)]u8 = undefined;
-    try memory.read(self.descriptor + @as(u64, index) * @sizeOf(Descriptor), &bytes);
+    try memory.read(try address(self.descriptor, @as(u64, index) * @sizeOf(Descriptor)), &bytes);
     return .{
         .addr = std.mem.readInt(u64, bytes[0..8], .little),
         .len = std.mem.readInt(u32, bytes[8..12], .little),
@@ -83,11 +87,12 @@ pub fn descriptorAt(self: *const Queue, memory: *const GuestMemory, index: u16) 
 /// The head of the next chain the driver published, or nothing.
 pub fn next(self: *Queue, memory: *GuestMemory) Error!?u16 {
     if (self.size == 0) return Error.BadDescriptor;
-    const published = try readU16(memory, self.available + 2);
+    if (self.size == 0) return error.BadDescriptor;
+    const published = try readU16(memory, try address(self.available, 2));
     if (published == self.last_available) return null;
 
     const slot = self.last_available % self.size;
-    const head = try readU16(memory, self.available + 4 + @as(u64, slot) * 2);
+    const head = try readU16(memory, try address(self.available, 4 + @as(u64, slot) * 2));
     if (head >= self.size) return Error.BadDescriptor;
 
     self.last_available +%= 1;
@@ -102,7 +107,8 @@ pub fn next(self: *Queue, memory: *GuestMemory) Error!?u16 {
 /// rather than by a flag about it.
 pub fn waiting(self: *const Queue, memory: *GuestMemory) bool {
     if (!self.ready) return false;
-    const published = readU16(memory, self.available + 2) catch return false;
+    const at = address(self.available, 2) catch return false;
+    const published = readU16(memory, at) catch return false;
     return published != self.last_available;
 }
 pub const Walk = struct {
@@ -139,15 +145,16 @@ pub fn walk(self: *const Queue, head: u16) Walk {
 
 /// Tell the driver the chain is finished, and how much was written into it.
 pub fn complete(self: *Queue, memory: *GuestMemory, head: u16, written: u32) Error!void {
-    const index = try readU16(memory, self.used + 2);
+    if (self.size == 0) return error.BadDescriptor;
+    const index = try readU16(memory, try address(self.used, 2));
     const slot = index % self.size;
-    const at = self.used + 4 + @as(u64, slot) * 8;
+    const at = try address(self.used, 4 + @as(u64, slot) * 8);
 
     try writeU32(memory, at, head);
-    try writeU32(memory, at + 4, written);
+    try writeU32(memory, try address(at, 4), written);
     // The counter moves last, because the driver reads it to decide the entry above
     // is there at all.
-    try writeU16(memory, self.used + 2, index +% 1);
+    try writeU16(memory, try address(self.used, 2), index +% 1);
 }
 const base = 0x4000_0000;
 const ring_size = 4;

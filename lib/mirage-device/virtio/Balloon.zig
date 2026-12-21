@@ -213,7 +213,7 @@ fn drain(self: *Balloon, memory: *GuestMemory, which: usize) Error!u32 {
     if (!queue.ready) return 0;
 
     var served: u32 = 0;
-    while (true) {
+    while (served < queue.size) {
         // Only start a chain there is room for the whole of. Half a chain recorded is pages
         // the guest believes are held and that this side never hands back.
         if (which == queue_inflate and self.pending.len - self.pending_len < batch) break;

@@ -113,8 +113,8 @@ pub const Error = error{
 
 /// Bind a socket for one session. The path is the session's name: whoever starts the guest chooses
 /// it and hands it to whoever holds the other end.
-pub fn listen(path: []const u8) Error!Server {
-    const fd = socket.hold(path) catch return Error.CannotListen;
+pub fn listen(io: std.Io, path: []const u8) Error!Server {
+    const fd = socket.hold(io, path) catch return Error.CannotListen;
     return .{ .listener = fd, .path = path };
 }
 
@@ -552,7 +552,7 @@ test "a stream asked for before the guest opened one is refused rather than wait
     var vsock: Vsock = undefined;
     const ports = [1]u32{1024};
     untouched(&vsock, &ports);
-    var held = try Server.listen(path);
+    var held = try Server.listen(std.testing.io, path);
     defer held.close(&vsock);
 
     const mine = try socket.reach(path);
@@ -578,7 +578,7 @@ test "a session that ends takes its path with it" {
     var vsock: Vsock = undefined;
     const ports = [1]u32{1024};
     untouched(&vsock, &ports);
-    var held = try Server.listen(path);
+    var held = try Server.listen(std.testing.io, path);
     held.close(&vsock);
 
     // Nothing is listening there any more, so nothing can join a session that has ended.
@@ -592,7 +592,7 @@ test "a stream the guest closed while it waited is forgotten, whichever place it
     var vsock: Vsock = undefined;
     const ports = [1]u32{1024};
     untouched(&vsock, &ports);
-    var held = try Server.listen(path);
+    var held = try Server.listen(std.testing.io, path);
     defer held.close(&vsock);
 
     const mine = try socket.reach(path);
@@ -628,7 +628,7 @@ test "a waiting stream the guest closed does not cost the next one its place" {
     var vsock: Vsock = undefined;
     const ports = [1]u32{1024};
     untouched(&vsock, &ports);
-    var held = try Server.listen(path);
+    var held = try Server.listen(std.testing.io, path);
     defer held.close(&vsock);
 
     // Every place taken by a stream the guest has closed. The transport knows none of these, which
@@ -647,7 +647,7 @@ test "a name the guest gave up reaching for stops holding its place" {
     var vsock: Vsock = undefined;
     const ports = [1]u32{1024};
     untouched(&vsock, &ports);
-    var held = try Server.listen(path);
+    var held = try Server.listen(std.testing.io, path);
     defer held.close(&vsock);
 
     // Every place taken by a question already asked. Being told is what took these out of the

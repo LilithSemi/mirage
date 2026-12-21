@@ -131,7 +131,9 @@ pub fn receive(self: *Net, memory: *GuestMemory, into: []u8) Error!?usize {
     const tx = &self.queues[queue_tx];
     if (!tx.ready) return null;
 
-    while (try tx.next(memory)) |head| {
+    var serviced: usize = 0;
+    while (serviced < tx.size) : (serviced += 1) {
+        const head = try tx.next(memory) orelse break;
         var chain = tx.walk(head);
         const header = self.headerSize();
 

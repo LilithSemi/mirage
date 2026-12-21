@@ -264,7 +264,9 @@ fn drain(self: *Vsock, memory: *GuestMemory) Error!u32 {
     if (!tx.ready) return 0;
 
     var count: u32 = 0;
-    while (try tx.next(memory)) |head| {
+    var serviced: usize = 0;
+    while (serviced < tx.size) : (serviced += 1) {
+        const head = try tx.next(memory) orelse break;
         var chain = tx.walk(head);
         count += 1;
 

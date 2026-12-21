@@ -137,7 +137,9 @@ pub fn serve(self: *Fs, memory: *GuestMemory, which: usize) Error!u32 {
     self.mmio.served(which);
 
     var served: u32 = 0;
-    while (try queue.next(memory)) |head| {
+    var serviced: usize = 0;
+    while (serviced < queue.size) : (serviced += 1) {
+        const head = try queue.next(memory) orelse break;
         var chain = queue.walk(head);
 
         // The message is every readable part, one after another. A driver may split it anywhere.

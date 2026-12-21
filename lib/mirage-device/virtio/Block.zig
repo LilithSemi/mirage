@@ -89,7 +89,9 @@ pub fn serve(self: *Block, memory: *GuestMemory) Error!u32 {
     if (!queue.ready) return 0;
 
     var served: u32 = 0;
-    while (try queue.next(memory)) |head| {
+    var serviced: usize = 0;
+    while (serviced < queue.size) : (serviced += 1) {
+        const head = try queue.next(memory) orelse break;
         var chain = queue.walk(head);
 
         const request = (try chain.next(memory)) orelse continue;

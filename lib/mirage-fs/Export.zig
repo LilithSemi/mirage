@@ -57,6 +57,7 @@ const Offer = struct {
     /// The directory itself, held open once it is first needed. Every name under it is reached by
     /// walking down from this one, a component at a time and never through a symlink.
     root: ?std.Io.Dir = null,
+    file_leaf: ?[]const u8 = null,
 };
 
 /// One file or directory the guest has been told about, by the path it is at. A path rather than a
@@ -223,6 +224,7 @@ pub fn offer(self: *Export, name: []const u8, at: []const u8, writable: bool) Er
         self.gpa.free(one.at);
         if (one.root) |dir| dir.close(self.io);
         one.root = null;
+        one.file_leaf = null;
         one.at = moved;
         one.writable = writable;
         return;
@@ -448,7 +450,11 @@ const Spot = struct {
 fn rootOf(self: *Export, index: u32) ?std.Io.Dir {
     const one = &self.offers[index];
     if (one.root) |dir| return dir;
-    const dir = std.Io.Dir.openDirAbsolute(self.io, one.at, .{}) catch return null;
+    const stat = std.Io.Dir.cwd().statFile(self.io, one.at, .{ .follow_symlinks = false }) catch return null;
+    const directory = if (stat.kind == .file) std.fs.path.dirname(one.at) orelse return null else one.at;
+    if (stat.kind != .file and stat.kind != .directory) return null;
+    const dir = std.Io.Dir.openDirAbsolute(self.io, directory, .{ .follow_symlinks = false }) catch return null;
+    one.file_leaf = if (stat.kind == .file) std.fs.path.basename(one.at) else null;
     one.root = dir;
     return dir;
 }
@@ -480,6 +486,10 @@ fn spotOf(self: *Export, nodeid: u64, extra: ?[]const u8, into: []u8) ?Spot {
     }
 
     var dir = self.rootOf(node.offer) orelse return null;
+    if (self.offers[node.offer].file_leaf) |leaf| {
+        if (at != 0) return null;
+        return .{ .dir = dir, .leaf = leaf, .held = false };
+    }
     const whole = into[0..at];
     if (whole.len == 0) return .{ .dir = dir, .leaf = ".", .held = false };
 
@@ -577,7 +587,6 @@ fn nodeFor(self: *Export, offer_index: u32, path: []u8) Error!u64 {
     const generation = self.offers[offer_index].generation;
     var key_room: [4200]u8 = undefined;
     const key = std.fmt.bufPrint(&key_room, "{d}/{d}/{s}", .{ offer_index, generation, path }) catch {
-        self.gpa.free(path);
         return Error.OutOfMemory;
     };
     if (self.known.get(key)) |which| {
@@ -591,9 +600,10 @@ fn nodeFor(self: *Export, offer_index: u32, path: []u8) Error!u64 {
     }
 
     const held_key = self.gpa.dupe(u8, key) catch {
-        self.gpa.free(path);
         return Error.OutOfMemory;
     };
+
+    errdefer self.gpa.free(held_key);
 
     // A slot nobody holds any more, if there is one. Every use of it has its own number, so a guest
     // holding the old one is told there is nothing there.
@@ -607,7 +617,8 @@ fn nodeFor(self: *Export, offer_index: u32, path: []u8) Error!u64 {
             .lookups = 1,
         };
         self.known.put(self.gpa, held_key, nodeIdOf(index, node.own)) catch {
-            self.gpa.free(held_key);
+            node.lookups = 0;
+            node.path = &.{};
             return Error.OutOfMemory;
         };
         return nodeIdOf(index, node.own);
@@ -620,7 +631,6 @@ fn nodeFor(self: *Export, offer_index: u32, path: []u8) Error!u64 {
     });
     const which = nodeIdOf(self.nodes.items.len - 1, 0);
     self.known.put(self.gpa, held_key, which) catch {
-        self.gpa.free(held_key);
         // Without the map this node could not be found again, and a second name would make a second
         // node for the same file. Better to have no node at all than two.
         _ = self.nodes.pop();
@@ -1452,6 +1462,28 @@ const Bench = struct {
         self.gpa.destroy(self.threaded);
     }
 };
+
+test "an offered file does not expose sibling paths" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "note", .data = "note" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "private", .data = "private" });
+    var root: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &root);
+    const file = try std.fs.path.join(allocator, &.{ root[0..n], "note" });
+    defer allocator.free(file);
+    var fs = try Export.init(allocator, io);
+    defer fs.deinit();
+    try fs.offer("note", file, true);
+    const path = try allocator.dupe(u8, "");
+    const node = try fs.nodeFor(0, path);
+    var scratch: [4096]u8 = undefined;
+    const spot = fs.spotOf(node, null, &scratch) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("note", spot.leaf);
+    try std.testing.expect(fs.spotOf(node, "private", &scratch) == null);
+}
 
 test "a lookup through a link node does not reach what the link points at" {
     const gpa = std.testing.allocator;
