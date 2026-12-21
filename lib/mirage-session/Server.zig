@@ -70,6 +70,10 @@ pub const Sharing = struct {
     offer: *const fn (ctx: *anyopaque, name: []const u8, at: []const u8, writable: bool) bool,
     /// Take one back, closing whatever the guest still holds open on it.
     withdraw: *const fn (ctx: *anyopaque, name: []const u8) void,
+    /// Deny a host path across every offer.
+    deny: ?*const fn (ctx: *anyopaque, path: []const u8) void = null,
+    /// Keep a host path readable and refuse changes to it.
+    read_only: ?*const fn (ctx: *anyopaque, path: []const u8) void = null,
 };
 
 listener: posix.socket_t,
@@ -329,6 +333,7 @@ fn answer(self: *Server, vsock: *Vsock) void {
             .reached => self.settleName(vsock, frame, carried),
             .share => self.takeShare(frame),
             .unshare => self.dropShare(frame),
+            .rule => self.takeRule(frame),
             .stop => {
                 self.asked_stop = true;
                 return;
@@ -395,6 +400,17 @@ fn takeShare(self: *Server, frame: wire.Frame) void {
     }
     self.offered_shares += 1;
     self.say(client, .{ .tag = .shared, .reason = if (writable) .writable else .read_only });
+}
+
+/// Apply a host path rule to every directory this session offers.
+fn takeRule(self: *Server, frame: wire.Frame) void {
+    const holder = self.sharing orelse return;
+    if (frame.text.len == 0) return;
+    switch (frame.reason) {
+        .denied => if (holder.deny) |apply| apply(holder.ctx, frame.text),
+        .read_only => if (holder.read_only) |apply| apply(holder.ctx, frame.text),
+        else => {},
+    }
 }
 
 /// Take one back. Nothing can fail here: a name nobody offered is already not offered.

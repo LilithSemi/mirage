@@ -25,7 +25,6 @@ const ram_base = host.ram_base;
 const uart_base = host.uart_base;
 const guest_cid = host.guest_cid;
 const guest_mac = host.guest_mac;
-const driveCpu = host.driveCpu;
 const hostResolver = host.hostResolver;
 const usage = Options.usage;
 
@@ -180,12 +179,35 @@ fn armTicks(milliseconds: isize) void {
 /// it comes out: a snapshot taken without this waits forever on the first CPU it tries to save. The
 /// signal is what brings it out, the flag is what stops it going back in, and joining is what makes
 /// sure it is out before anything reads it.
-fn stopOthers(threads: []const std.Thread, end: *Host) void {
+const CpuSlot = struct {
+    ended: std.atomic.Value(bool) = .init(false),
+};
+
+fn driveTracked(
+    hv: backend.Backend,
+    id: backend.Backend.VcpuId,
+    options: core.Launch.Run,
+    slot: *CpuSlot,
+) void {
+    defer slot.ended.store(true, .release);
+    host.driveCpu(hv, id, options);
+}
+
+fn stopOthers(threads: []const std.Thread, slots: []const CpuSlot, end: *Host) void {
     end.stopping.store(true, .release);
 
     const pid: i32 = @intCast(std.os.linux.getpid());
-    for (threads) |each| {
-        _ = std.os.linux.tgkill(pid, @intCast(each.getHandle()), std.os.linux.SIG.ALRM);
+    const pause: std.os.linux.timespec = .{ .sec = 0, .nsec = std.time.ns_per_ms };
+    var rounds: usize = 0;
+    while (rounds < 2000) : (rounds += 1) {
+        var left = false;
+        for (threads, slots) |each, slot| {
+            if (slot.ended.load(.acquire)) continue;
+            left = true;
+            _ = std.os.linux.tgkill(pid, @intCast(each.getHandle()), std.os.linux.SIG.ALRM);
+        }
+        if (!left) break;
+        _ = std.os.linux.nanosleep(&pause, null);
     }
     for (threads) |each| each.join();
 }
@@ -570,7 +592,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []cons
     // one can connect as soon as the process exists rather than guessing when it is ready.
     const held: ?*sessionmod.Server = if (options.session) |path| room: {
         const one = try gpa.create(sessionmod.Server);
-        one.* = sessionmod.Server.listen(path) catch {
+        one.* = sessionmod.Server.listen(io, path) catch {
             try say.print("cannot hold a session at {s}\n", .{path});
             return;
         };
@@ -999,9 +1021,12 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []cons
     // thread. The first CPU is the one whose answer is the machine's, and when it stops the run is over.
     const threads = try gpa.alloc(std.Thread, options.cpus - 1);
     defer gpa.free(threads);
+    const slots = try gpa.alloc(CpuSlot, options.cpus - 1);
+    defer gpa.free(slots);
+    for (slots) |*slot| slot.* = .{};
     var started: usize = 0;
     for (ids[1..], 0..) |each, index| {
-        threads[index] = std.Thread.spawn(.{}, driveCpu, .{ hv, each, driving }) catch |err| {
+        threads[index] = std.Thread.spawn(.{}, driveTracked, .{ hv, each, driving, &slots[index] }) catch |err| {
             try say.print("cannot start cpu {d}: {t}\n", .{ each, err });
             return;
         };
@@ -1020,7 +1045,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []cons
         try say.print("the guest stopped badly: {t}, kvm said {?}\n", .{ err, machine.fault });
         // Every other CPU stops here too. A fault is not a reason to return while another CPU is
         // still inside the hypervisor holding pointers into this frame.
-        stopOthers(threads[0..started], &end);
+        stopOthers(threads[0..started], slots[0..started], &end);
         // A caller waiting on this session hears the fault. Without this it learns only that the
         // socket closed, which reads the same as a guest that finished its work.
         if (held) |one| {
@@ -1032,7 +1057,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []cons
 
     // Every other CPU comes out of the hypervisor and stops before anything reads its state. Nothing
     // below this point is safe while another CPU is still running the guest.
-    stopOthers(threads[0..started], &end);
+    stopOthers(threads[0..started], slots[0..started], &end);
 
     // Whoever holds the session learns the guest has gone from a message, so a call already in
     // flight fails rather than waiting for a guest that is not there.

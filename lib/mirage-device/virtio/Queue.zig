@@ -301,3 +301,16 @@ test "a completed chain is written to the used ring" {
     try testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, f.bytes[0x200 + 4 ..][0..4], .little));
     try testing.expectEqual(@as(u32, 16), std.mem.readInt(u32, f.bytes[0x200 + 8 ..][0..4], .little));
 }
+
+test "guest ring addresses that overflow are refused" {
+    var f = Fixture{};
+    var memory = f.memory();
+    var q = f.queue();
+    q.descriptor = std.math.maxInt(u64) - 1;
+    try std.testing.expectError(error.BadDescriptor, q.descriptorAt(&memory, 1));
+    q.available = std.math.maxInt(u64);
+    try std.testing.expectError(error.BadDescriptor, q.next(&memory));
+    try std.testing.expect(!q.waiting(&memory));
+    q.used = std.math.maxInt(u64);
+    try std.testing.expectError(error.BadDescriptor, q.complete(&memory, 0, 0));
+}

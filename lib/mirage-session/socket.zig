@@ -8,6 +8,7 @@
 //! waits stops the guest.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const system = std.posix.system;
 const posix = std.posix;
 
@@ -79,11 +80,68 @@ pub fn hold(io: std.Io, path: []const u8) Error!posix.fd_t {
     return fd;
 }
 
-/// Take whoever is waiting, or nothing. Never waits.
+/// The user at the other end of a local socket, when the kernel exposes it.
+pub fn peerUid(handle: posix.fd_t) ?posix.uid_t {
+    switch (builtin.os.tag) {
+        .linux => {
+            const Ucred = extern struct { pid: i32, uid: u32, gid: u32 };
+            var credentials: Ucred = undefined;
+            var length: posix.socklen_t = @sizeOf(Ucred);
+            const rc = std.os.linux.getsockopt(
+                handle,
+                std.os.linux.SOL.SOCKET,
+                std.os.linux.SO.PEERCRED,
+                @ptrCast(&credentials),
+                &length,
+            );
+            if (posix.errno(rc) != .SUCCESS or length != @sizeOf(Ucred)) return null;
+            if (credentials.pid == 0 or credentials.uid == std.math.maxInt(u32)) return null;
+            return credentials.uid;
+        },
+        .macos => {
+            const Xucred = extern struct {
+                version: u32,
+                uid: u32,
+                ngroups: i16,
+                groups: [16]u32,
+            };
+            const sol_local: i32 = 0;
+            const local_peercred: u32 = 1;
+            const xucred_version: u32 = 0;
+            var credentials: Xucred = undefined;
+            var length: posix.socklen_t = @sizeOf(Xucred);
+            const rc = std.c.getsockopt(handle, sol_local, local_peercred, &credentials, &length);
+            if (rc != 0 or credentials.version != xucred_version) return null;
+            if (credentials.uid == std.math.maxInt(u32)) return null;
+            return credentials.uid;
+        },
+        else => return null,
+    }
+}
+
+fn ownUid() posix.uid_t {
+    return switch (builtin.os.tag) {
+        .linux => @intCast(std.os.linux.geteuid()),
+        .macos => std.c.geteuid(),
+        else => 0,
+    };
+}
+
+fn sameUser(handle: posix.fd_t) bool {
+    const theirs = peerUid(handle) orelse return false;
+    return theirs == ownUid();
+}
+
+/// Take whoever is waiting, or nothing. Never waits. A peer that is not this user is closed
+/// before any message can reach the guest.
 pub fn take(listener: posix.fd_t) ?posix.fd_t {
     const rc = system.accept(listener, null, null);
     if (posix.errno(rc) != .SUCCESS) return null;
     const fd: posix.fd_t = @intCast(rc);
+    if (!sameUser(fd)) {
+        close(fd);
+        return null;
+    }
     dontWait(fd) catch {
         close(fd);
         return null;
@@ -162,4 +220,13 @@ test "a pair carries bytes and says when an end has gone" {
 test "a path longer than an address holds is refused before anything opens" {
     var long: [256]u8 = @splat('x');
     try std.testing.expectError(Error.PathTooLong, hold(std.testing.io, &long));
+}
+
+test "a peer on the same user's socket has that user's credentials" {
+    const made = try pair();
+    defer close(made[0]);
+    defer close(made[1]);
+    try std.testing.expectEqual(sameUser(made[0]), sameUser(made[1]));
+    try std.testing.expectEqual(@as(?posix.uid_t, ownUid()), peerUid(made[0]));
+    try std.testing.expect(sameUser(made[0]));
 }

@@ -209,8 +209,9 @@ pub const Host = struct {
     frame_at: i96 = 0,
     /// Counts the turns, so the serial output can be pushed out now and then. A guest that
     /// is killed before it stops would otherwise lose whatever is still buffered, which is
-    /// exactly the output someone debugging needs.
-    turns: u32 = 0,
+    /// exactly the output someone debugging needs. Held atomically because a ticker thread
+    /// reads it on the platform that needs one.
+    turns: std.atomic.Value(u64) = .init(0),
 
     pub fn launchHost(self: *Host) core.Launch.Host {
         return .{ .ctx = self, .step = Host.step };
@@ -238,7 +239,8 @@ pub const Host = struct {
         if (!balloon.mayRelease()) return;
 
         var ranges: [32]device.virtio.Balloon.Range = undefined;
-        while (true) {
+        var batches: usize = 0;
+        while (batches < 32) : (batches += 1) {
             const count = balloon.take(&ranges);
             if (count == 0) return;
 
@@ -281,7 +283,10 @@ pub const Host = struct {
         var frame: [device.virtio.Net.max_frame]u8 = undefined;
         var answer: [device.virtio.Net.max_frame]u8 = undefined;
 
-        while (card.receive(memory, &frame) catch null) |length| {
+        var served: usize = 0;
+        while (served < 64) : (served += 1) {
+            const taken = card.receive(memory, &frame) catch break;
+            const length = taken orelse break;
             self.frames_out += 1;
             if (nat.fromGuest(frame[0..length], &answer)) |reply| {
                 const went = card.send(memory, reply) catch break;
@@ -316,7 +321,8 @@ pub const Host = struct {
         }
 
         var frame: [device.virtio.Net.max_frame]u8 = undefined;
-        while (true) {
+        var served: usize = 0;
+        while (served < 64) : (served += 1) {
             const got = tap.read(&frame) catch {
                 self.helper_gone = true;
                 return;
@@ -331,7 +337,10 @@ pub const Host = struct {
             self.frames_in += 1;
         }
 
-        while (card.receive(memory, &frame) catch null) |length| {
+        var drained: usize = 0;
+        while (drained < 64) : (drained += 1) {
+            const taken = card.receive(memory, &frame) catch break;
+            const length = taken orelse break;
             const went = tap.write(frame[0..length]) catch {
                 self.helper_gone = true;
                 return;
@@ -358,7 +367,9 @@ pub const Host = struct {
             };
             relay.arrived(got);
         }
-        while (relay.next()) |frame| {
+        var relayed: usize = 0;
+        while (relayed < 64) : (relayed += 1) {
+            const frame = relay.next() orelse break;
             // A guest that has left no buffer keeps the frame waiting rather than losing it.
             const went = card.send(memory, frame) catch break;
             if (!went) break;
@@ -368,7 +379,10 @@ pub const Host = struct {
 
         // From the guest to the helper.
         var frame: [device.virtio.Net.max_frame]u8 = undefined;
-        while (card.receive(memory, &frame) catch null) |length| {
+        var from_guest: usize = 0;
+        while (from_guest < 64) : (from_guest += 1) {
+            const taken = card.receive(memory, &frame) catch break;
+            const length = taken orelse break;
             if (!relay.send(frame[0..length])) break;
             self.frames_out += 1;
         }
@@ -413,8 +427,8 @@ pub const Host = struct {
         if (self.stopping.load(.acquire)) return false;
 
         // Often enough to follow a boot, rarely enough not to be a write syscall per exit.
-        self.turns +%= 1;
-        if (self.turns % 512 == 0) self.out.flush() catch {};
+        const turn = self.turns.fetchAdd(1, .monotonic) +% 1;
+        if (turn % 512 == 0) self.out.flush() catch {};
 
         if (self.deadline) |when| {
             if (std.Io.Clock.awake.now(self.io).nanoseconds > when) {

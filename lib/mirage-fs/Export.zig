@@ -41,6 +41,13 @@ pub const tag = "mirage";
 /// How many things may be offered at once.
 pub const max_offers = 32;
 
+/// The largest table of names that have been looked up and not yet forgotten.
+pub const max_nodes = 1 << 18;
+
+/// The most data a guest may write through this export. A share is not a promise that
+/// the host's disk is arbitrarily large.
+pub const default_write_quota: u64 = 16 << 30;
+
 /// One directory on this machine, under the name the guest sees it by.
 const Offer = struct {
     used: bool = false,
@@ -135,6 +142,10 @@ const Handle = struct {
 gpa: std.mem.Allocator,
 io: std.Io,
 offers: [max_offers]Offer = @splat(.{}),
+denied: std.ArrayList([]u8) = .empty,
+read_only: std.ArrayList([]u8) = .empty,
+quota: u64 = default_write_quota,
+write_quota_used: u64 = 0,
 nodes: std.ArrayList(Node),
 /// Which node a path is, so finding one costs the same whether the export holds ten names or a
 /// hundred thousand. A store is the second, and walking one with a search per name costs the square
@@ -249,6 +260,72 @@ pub fn offer(self: *Export, name: []const u8, at: []const u8, writable: bool) Er
     self.offered += 1;
 }
 
+/// Deny a host path across all offers, including future offers.
+pub fn denyPath(self: *Export, path: []const u8) Error!void {
+    return self.addPolicyPath(&self.denied, path);
+}
+
+/// Deny writes to a host path across all offers, while reads remain allowed.
+pub fn readOnlyPath(self: *Export, path: []const u8) Error!void {
+    return self.addPolicyPath(&self.read_only, path);
+}
+
+fn addPolicyPath(self: *Export, list: *std.ArrayList([]u8), path: []const u8) Error!void {
+    if (path.len == 0 or path[0] != '/') return error.BadPath;
+    for (list.items) |one| if (std.mem.eql(u8, one, path)) return;
+    const copy = try self.gpa.dupe(u8, path);
+    errdefer self.gpa.free(copy);
+    try list.append(self.gpa, copy);
+    self.closeHandles();
+}
+
+fn closeHandles(self: *Export) void {
+    for (&self.handles) |*each| {
+        if (each.open) |file| file.close(self.io);
+        if (each.walking) |one| one.close(self.io);
+        each.* = .{};
+    }
+}
+
+fn pathListedUnder(list: []const []u8, path: []const u8) bool {
+    for (list) |one| {
+        if (std.mem.eql(u8, path, one)) return true;
+        if (std.mem.startsWith(u8, path, one) and path.len > one.len and path[one.len] == '/') return true;
+    }
+    return false;
+}
+
+fn pathHoldsListed(list: []const []u8, path: []const u8) bool {
+    if (path.len == 0) return list.len != 0;
+    for (list) |one| {
+        if (std.mem.startsWith(u8, one, path) and one.len > path.len and one[path.len] == '/') return true;
+    }
+    return false;
+}
+
+fn hostPath(offered: Offer, relative: []const u8, into: []u8) ?[]const u8 {
+    if (relative.len == 0) return offered.at;
+    return std.fmt.bufPrint(into, "{s}/{s}", .{ offered.at, relative }) catch null;
+}
+
+fn isDenied(self: *const Export, offered: Offer, relative: []const u8) bool {
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = hostPath(offered, relative, &buffer) orelse return true;
+    return pathListedUnder(self.denied.items, path);
+}
+
+fn isReadOnly(self: *const Export, offered: Offer, relative: []const u8) bool {
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = hostPath(offered, relative, &buffer) orelse return true;
+    return pathListedUnder(self.read_only.items, path);
+}
+
+fn holdsProtected(self: *const Export, offered: Offer, relative: []const u8) bool {
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = hostPath(offered, relative, &buffer) orelse return true;
+    return pathHoldsListed(self.denied.items, path) or pathHoldsListed(self.read_only.items, path);
+}
+
 /// Take one back. Anything the guest still holds open on it stops working: a share taken away has to
 /// be gone, not gone for the next program to look.
 pub fn withdraw(self: *Export, name: []const u8) void {
@@ -279,6 +356,10 @@ fn findOffer(self: *Export, name: []const u8) ?u32 {
 }
 
 pub fn deinit(self: *Export) void {
+    for (self.denied.items) |path| self.gpa.free(path);
+    self.denied.deinit(self.gpa);
+    for (self.read_only.items) |path| self.gpa.free(path);
+    self.read_only.deinit(self.gpa);
     for (&self.offers) |*each| {
         if (!each.used) continue;
         self.gpa.free(each.name);
@@ -485,6 +566,7 @@ fn spotOf(self: *Export, nodeid: u64, extra: ?[]const u8, into: []u8) ?Spot {
         at += slash + name.len;
     }
 
+    if (self.isDenied(offered, into[0..at])) return null;
     var dir = self.rootOf(node.offer) orelse return null;
     if (self.offers[node.offer].file_leaf) |leaf| {
         if (at != 0) return null;
@@ -517,7 +599,24 @@ fn mayWrite(self: *Export, nodeid: u64) bool {
     const node = (self.nodeAt(nodeid) orelse return false).*;
     if (node.offer >= self.offers.len) return false;
     const offered = self.offers[node.offer];
-    return offered.used and offered.generation == node.generation and offered.writable;
+    if (!(offered.used and offered.generation == node.generation and offered.writable)) return false;
+    return !self.isDenied(offered, node.path) and !self.isReadOnly(offered, node.path);
+}
+
+fn childWritable(self: *Export, nodeid: u64, name: []const u8, ancestor: bool) bool {
+    if (nodeid == 1) return false;
+    const node = (self.nodeAt(nodeid) orelse return false).*;
+    if (node.offer >= self.offers.len) return false;
+    const offered = self.offers[node.offer];
+    if (!(offered.used and offered.generation == node.generation and offered.writable)) return false;
+    var buffer: [4096]u8 = undefined;
+    const relative = if (node.path.len == 0)
+        name
+    else
+        std.fmt.bufPrint(&buffer, "{s}/{s}", .{ node.path, name }) catch return false;
+    if (self.isDenied(offered, relative) or self.isReadOnly(offered, relative)) return false;
+    if (ancestor and self.holdsProtected(offered, relative)) return false;
+    return true;
 }
 
 /// What the directory the guest mounted looks like: a directory holding one name per offer, owned by
@@ -623,6 +722,7 @@ fn nodeFor(self: *Export, offer_index: u32, path: []u8) Error!u64 {
         };
         return nodeIdOf(index, node.own);
     }
+    if (self.nodes.items.len >= max_nodes) return Error.OutOfMemory;
     try self.nodes.append(self.gpa, .{
         .offer = offer_index,
         .generation = generation,
@@ -859,8 +959,14 @@ fn write(self: *Export, into: []u8, head: wire.Header, body: []const u8) usize {
     const held = self.heldAt(asked.handle) orelse return self.refuse(into, head, wire.err.badf);
     const file = held.open orelse return self.refuse(into, head, wire.err.badf);
 
+    if (bytes.len > self.quota -| self.write_quota_used) return self.refuse(into, head, wire.err.nospc);
+    const end = std.math.add(u64, asked.offset, bytes.len) catch
+        return self.refuse(into, head, wire.err.fbig);
+    if (end > self.quota) return self.refuse(into, head, wire.err.nospc);
+
     file.writePositionalAll(self.io, bytes, asked.offset) catch
         return self.refuse(into, head, wire.err.io);
+    self.write_quota_used += bytes.len;
     self.written_bytes += bytes.len;
     return wire.Answer.write(into, head.unique, 0, wire.Write.writeOut(into[wire.Answer.size..], bytes.len));
 }
@@ -872,6 +978,7 @@ fn create(self: *Export, into: []u8, head: wire.Header, body: []const u8) usize 
         self.turned_away += 1;
         return self.refuse(into, head, wire.err.noent);
     }
+    if (!self.childWritable(head.nodeid, asked.name, false)) return self.refuse(into, head, wire.err.rofs);
 
     var room: [4096]u8 = undefined;
     const spot = self.spotOf(head.nodeid, asked.name, &room) orelse
@@ -939,6 +1046,7 @@ fn setattr(self: *Export, into: []u8, head: wire.Header, body: []const u8) usize
     defer spot.close(self.io);
 
     if (asked.valid & wire.SetAttr.wants_size != 0) {
+        if (asked.size > self.quota) return self.refuse(into, head, wire.err.nospc);
         // Through a handle when the guest gave one, because the file may have been taken away by
         // name since it was opened.
         if (self.heldAt(asked.handle)) |held| {
@@ -1002,6 +1110,7 @@ fn makeDirectory(self: *Export, into: []u8, head: wire.Header, body: []const u8)
         self.turned_away += 1;
         return self.refuse(into, head, wire.err.noent);
     }
+    if (!self.childWritable(head.nodeid, asked.name, false)) return self.refuse(into, head, wire.err.rofs);
 
     var room: [4096]u8 = undefined;
     const spot = self.spotOf(head.nodeid, asked.name, &room) orelse
@@ -1030,6 +1139,7 @@ fn remove(self: *Export, into: []u8, head: wire.Header, body: []const u8, direct
         self.turned_away += 1;
         return self.refuse(into, head, wire.err.noent);
     }
+    if (!self.childWritable(head.nodeid, name, true)) return self.refuse(into, head, wire.err.rofs);
 
     var room: [4096]u8 = undefined;
     const spot = self.spotOf(head.nodeid, name, &room) orelse
@@ -1061,9 +1171,9 @@ fn rename(self: *Export, into: []u8, head: wire.Header, body: []const u8, wide: 
         self.turned_away += 1;
         return self.refuse(into, head, wire.err.noent);
     }
-    // Moving into another directory is only allowed inside the same share: a rename across two of
-    // them would be a guest moving a file between things whoever holds the guest offered separately.
-    if (!self.mayWrite(asked.into_nodeid)) return self.refuse(into, head, wire.err.rofs);
+    if (!self.childWritable(head.nodeid, asked.from, true) or
+        !self.childWritable(asked.into_nodeid, asked.to, true))
+        return self.refuse(into, head, wire.err.rofs);
     const here = (self.nodeAt(head.nodeid) orelse return self.refuse(into, head, wire.err.noent)).*;
     const there = (self.nodeAt(asked.into_nodeid) orelse return self.refuse(into, head, wire.err.noent)).*;
     // Two shares are two filesystems as far as the guest is concerned, and a move between them is
@@ -1177,6 +1287,7 @@ fn makeLink(self: *Export, into: []u8, head: wire.Header, body: []const u8) usiz
         self.turned_away += 1;
         return self.refuse(into, head, wire.err.noent);
     }
+    if (!self.childWritable(head.nodeid, name, false)) return self.refuse(into, head, wire.err.rofs);
 
     var room: [4096]u8 = undefined;
     const spot = self.spotOf(head.nodeid, name, &room) orelse
@@ -1217,6 +1328,11 @@ fn makeHardLink(self: *Export, into: []u8, head: wire.Header, body: []const u8) 
     if (from_node.offer != here.offer or from_node.generation != here.generation) {
         return self.refuse(into, head, wire.err.invalid);
     }
+    if (!self.childWritable(head.nodeid, name, true)) return self.refuse(into, head, wire.err.rofs);
+    if (from_node.path.len != 0 and
+        (self.isDenied(self.offers[here.offer], from_node.path) or
+            self.isReadOnly(self.offers[here.offer], from_node.path)))
+        return self.refuse(into, head, wire.err.rofs);
 
     var from_room: [4096]u8 = undefined;
     var to_room: [4096]u8 = undefined;
@@ -1364,6 +1480,16 @@ fn readdir(self: *Export, into: []u8, head: wire.Header, body: []const u8) usize
             held.waiting_len = taking;
         }
         const name = held.waiting[0..held.waiting_len];
+        var child_buffer: [4096]u8 = undefined;
+        const parent = self.nodeAt(head.nodeid) orelse return self.refuse(into, head, wire.err.noent);
+        const child = if (parent.path.len == 0) name else std.fmt.bufPrint(&child_buffer, "{s}/{s}", .{ parent.path, name }) catch {
+            held.waiting_len = 0;
+            continue;
+        };
+        if (self.isDenied(self.offers[under_offer], child)) {
+            held.waiting_len = 0;
+            continue;
+        }
 
         // No room for it: it stays waiting and goes out at the front of the next answer.
         if (filled + wire.DirEntry.roomFor(name) > wanted) break;
@@ -1462,6 +1588,26 @@ const Bench = struct {
         self.gpa.destroy(self.threaded);
     }
 };
+
+test "denied paths cannot be looked up through an ancestor offer" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "secret", .data = "private" });
+    var root: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &root);
+    const path = try std.fs.path.join(allocator, &.{ root[0..n], "secret" });
+    defer allocator.free(path);
+    var fs = try Export.init(allocator, io);
+    defer fs.deinit();
+    try fs.offer("workspace", root[0..n], true);
+    try fs.denyPath(path);
+    const node = try fs.nodeFor(0, try allocator.dupe(u8, ""));
+    var scratch: [4096]u8 = undefined;
+    try std.testing.expect(fs.spotOf(node, "secret", &scratch) == null);
+    try std.testing.expect(fs.spotOf(node, null, &scratch) != null);
+}
 
 test "an offered file does not expose sibling paths" {
     const allocator = std.testing.allocator;
@@ -1959,6 +2105,69 @@ test "a guest writes into a share that allows it" {
     defer gpa.free(on_disk);
     try std.testing.expectEqualSlices(u8, said, on_disk);
     try std.testing.expectEqual(@as(u64, said.len), offered.written_bytes);
+}
+
+test "a read only host path stays read only inside a writable offer" {
+    const gpa = std.testing.allocator;
+    var bench = try Bench.open(gpa);
+    defer bench.close();
+
+    var offered = try Export.init(gpa, bench.io);
+    defer offered.deinit();
+    try offered.offer("work", bench.at, true);
+    var file_room: [512]u8 = undefined;
+    const protected = try std.fmt.bufPrint(&file_room, "{s}/hello", .{bench.at});
+    try offered.readOnlyPath(protected);
+
+    var request: [512]u8 = undefined;
+    var answered: [4096]u8 = undefined;
+    const work = try nodeOf(&offered, "work", &request, &answered);
+    var wrote = offered.answer(ask(&request, .lookup, work, "hello\x00"), &answered);
+    const nodeid = std.mem.readInt(u64, answered[wire.Answer.size..][0..8], .little);
+
+    var open_in: [8]u8 = @splat(0);
+    std.mem.writeInt(u32, open_in[0..4], 2, .little);
+    wrote = offered.answer(ask(&request, .open, nodeid, &open_in), &answered);
+    try std.testing.expectEqual(@as(?i32, wire.err.rofs), refusalIn(answered[0..wrote]));
+
+    wrote = offered.answer(ask(&request, .unlink, work, "hello\x00"), &answered);
+    try std.testing.expectEqual(@as(?i32, wire.err.rofs), refusalIn(answered[0..wrote]));
+
+    const read_only: [8]u8 = @splat(0);
+    wrote = offered.answer(ask(&request, .open, nodeid, &read_only), &answered);
+    try std.testing.expectEqual(@as(?i32, null), refusalIn(answered[0..wrote]));
+}
+
+test "a share refuses writes past its byte quota" {
+    const gpa = std.testing.allocator;
+    var bench = try Bench.open(gpa);
+    defer bench.close();
+
+    var offered = try Export.init(gpa, bench.io);
+    defer offered.deinit();
+    offered.quota = 4;
+    try offered.offer("work", bench.at, true);
+
+    var request: [1024]u8 = undefined;
+    var answered: [4096]u8 = undefined;
+    const work = try nodeOf(&offered, "work", &request, &answered);
+
+    var create_in: [wire.Create.in_size + 8]u8 = @splat(0);
+    std.mem.writeInt(u32, create_in[0..4], 0o101, .little);
+    std.mem.writeInt(u32, create_in[4..8], 0o100644, .little);
+    @memcpy(create_in[wire.Create.in_size..][0..6], "tiny\x00\x00");
+    var wrote = offered.answer(ask(&request, .create, work, &create_in), &answered);
+    try std.testing.expectEqual(@as(?i32, null), refusalIn(answered[0..wrote]));
+    const nodeid = std.mem.readInt(u64, answered[wire.Answer.size..][0..8], .little);
+    const handle = std.mem.readInt(u64, answered[wire.Answer.size + wire.Entry.size ..][0..8], .little);
+
+    const said = "12345";
+    var write_in: [wire.Write.in_size + said.len]u8 = @splat(0);
+    std.mem.writeInt(u64, write_in[0..8], handle, .little);
+    std.mem.writeInt(u32, write_in[16..20], said.len, .little);
+    @memcpy(write_in[wire.Write.in_size..], said);
+    wrote = offered.answer(ask(&request, .write, nodeid, &write_in), &answered);
+    try std.testing.expectEqual(@as(?i32, wire.err.nospc), refusalIn(answered[0..wrote]));
 }
 
 test "what the guest asked to be on the disk is on the disk before it is told so" {

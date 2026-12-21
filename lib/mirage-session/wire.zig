@@ -63,6 +63,9 @@ pub const Tag = enum(u8) {
     unshare = 12,
     /// What came of one of those two.
     shared = 13,
+    /// A host path rule for the guest's export. The reason is `denied` for a path
+    /// the guest may not read or write, or `read_only` for one it may not write.
+    rule = 14,
     /// An operation a reader has no name for. Never sent.
     _,
 };

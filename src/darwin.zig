@@ -75,20 +75,48 @@ const Waiting = struct {
 /// piece of state per CPU and is sized once.
 var waiting: [device.Gicv2.max_cpus]Waiting = @splat(.{});
 
+/// Where a secondary thread can be reached by a signal while it is inside the hypervisor.
+const Slot = struct {
+    thread_id: std.atomic.Value(usize) = .init(0),
+    ended: std.atomic.Value(bool) = .init(false),
+};
+
 /// Everything a CPU other than the first is given. One value rather than a closure, because a thread
 /// takes one argument and because nothing here is per CPU except which CPU it is.
 const Secondary = struct {
     machine: *backend.hvf.Machine,
     driving: core.Launch.Run,
     end: *Host,
+    slot: *Slot,
 };
+
+fn sleepMs(ms: u64) void {
+    const asked: std.c.timespec = .{
+        .sec = @intCast(ms / std.time.ms_per_s),
+        .nsec = @intCast((ms % std.time.ms_per_s) * std.time.ns_per_ms),
+    };
+    _ = std.c.nanosleep(&asked, null);
+}
 
 /// Bring every other CPU out of the hypervisor and wait for its thread.
 ///
 /// Nothing that reads the machine's state is safe while another CPU still runs the guest, and
-/// returning is no safer: those threads hold pointers into the frame that started them.
-fn stopOthers(threads: []const std.Thread, end: *Host) void {
+/// returning is no safer: those threads hold pointers into the frame that started them. A signal
+/// takes a CPU out of the hypervisor when the stop flag alone cannot.
+fn stopOthers(threads: []const std.Thread, slots: []const Slot, end: *Host) void {
     end.stopping.store(true, .release);
+    var rounds: usize = 0;
+    while (rounds < 2000) : (rounds += 1) {
+        var left = false;
+        for (slots) |slot| {
+            if (slot.ended.load(.acquire)) continue;
+            left = true;
+            const which = slot.thread_id.load(.acquire);
+            if (which != 0) _ = std.c.pthread_kill(@ptrFromInt(which), .ALRM);
+        }
+        if (!left) break;
+        sleepMs(1);
+    }
     for (threads) |each| each.join();
 }
 
@@ -97,6 +125,8 @@ fn stopOthers(threads: []const std.Thread, end: *Host) void {
 /// It makes its own CPU, because this hypervisor binds one to the thread that created it, and then
 /// waits until the guest asks for it. After that it is an ordinary CPU running the ordinary loop.
 fn driveSecondary(given: Secondary) void {
+    given.slot.thread_id.store(@intFromPtr(std.c.pthread_self()), .release);
+    defer given.slot.ended.store(true, .release);
     const hv = given.machine.backend();
     const id = hv.addVcpu() catch return;
     if (id >= device.Gicv2.max_cpus) return;
@@ -150,14 +180,46 @@ const Power = struct {
 /// never reads it. A signal is the only thing that brings a CPU out of this hypervisor then.
 fn onAlarm(_: std.c.SIG) callconv(.c) void {}
 
-fn armDeadline(seconds: u64) void {
-    var action: std.c.Sigaction = .{
+fn armAlarmHandler() void {
+    const action: std.c.Sigaction = .{
         .handler = .{ .handler = onAlarm },
         .mask = std.mem.zeroes(std.c.sigset_t),
         .flags = 0,
     };
     _ = std.c.sigaction(std.c.SIG.ALRM, &action, null);
+}
+
+fn armDeadline(seconds: u64) void {
     _ = std.c.alarm(@intCast(@min(seconds, std.math.maxInt(c_uint))));
+}
+
+/// A CPU that is spinning inside the hypervisor makes no exits, so the loop never reads
+/// the clock or the session socket. A ticker thread wakes the first CPU only when its
+/// turn count has stopped moving, so a working guest is not interrupted on every tick.
+const Ticker = struct {
+    primary: usize,
+    every_ms: u64,
+    done: *std.atomic.Value(bool),
+    turns: *std.atomic.Value(u64),
+};
+
+fn tickPrimary(ticker: Ticker) void {
+    var last = ticker.turns.load(.monotonic);
+    while (!ticker.done.load(.acquire)) {
+        var waited: u64 = 0;
+        while (waited < ticker.every_ms) {
+            if (ticker.done.load(.acquire)) return;
+            const step = @min(ticker.every_ms - waited, 5);
+            sleepMs(step);
+            waited += step;
+        }
+        const now = ticker.turns.load(.monotonic);
+        if (now != last) {
+            last = now;
+            continue;
+        }
+        _ = std.c.pthread_kill(@ptrFromInt(ticker.primary), .ALRM);
+    }
 }
 
 pub fn run(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []const [:0]const u8) !void {
@@ -307,7 +369,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []cons
 
     const held: ?*sessionmod.Server = if (options.session) |path| room: {
         const one = try gpa.create(sessionmod.Server);
-        one.* = sessionmod.Server.listen(path) catch {
+        one.* = sessionmod.Server.listen(io, path) catch {
             try say.print("cannot hold a session at {s}\n", .{path});
             return;
         };
@@ -541,14 +603,19 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []cons
     };
 
     // The other CPUs, each on a thread that makes its own and then waits for the guest to start it.
+    armAlarmHandler();
     const threads = try gpa.alloc(std.Thread, options.cpus - 1);
     defer gpa.free(threads);
+    const slots = try gpa.alloc(Slot, options.cpus - 1);
+    defer gpa.free(slots);
+    for (slots) |*slot| slot.* = .{};
     var started: usize = 0;
     while (started < threads.len) : (started += 1) {
         threads[started] = std.Thread.spawn(.{}, driveSecondary, .{Secondary{
             .machine = &machine,
             .driving = driving,
             .end = &end,
+            .slot = &slots[started],
         }}) catch break;
     }
     // How many CPUs really exist. The power interface refuses a CPU whose thread never made one,
@@ -556,6 +623,21 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []cons
     made = @intCast(1 + started);
 
     if (options.seconds) |limit| armDeadline(limit);
+
+    var tick_done = std.atomic.Value(bool).init(false);
+    var ticker: ?std.Thread = null;
+    if (options.tick_ms > 0) {
+        ticker = std.Thread.spawn(.{}, tickPrimary, .{Ticker{
+            .primary = @intFromPtr(std.c.pthread_self()),
+            .every_ms = options.tick_ms,
+            .done = &tick_done,
+            .turns = &end.turns,
+        }}) catch null;
+    }
+    defer if (ticker) |one| {
+        tick_done.store(true, .release);
+        one.join();
+    };
 
     const reason = core.Launch.run(hv, id, driving) catch |err| stopped: {
         try out.flush();
@@ -569,7 +651,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []cons
         try say.print("the guest stopped badly: {t}, the framework said {?}\n", .{ err, machine.fault });
         // Every other CPU stops here too. A fault is not a reason to return while another CPU is
         // still inside the hypervisor holding pointers into this frame.
-        stopOthers(threads[0..started], &end);
+        stopOthers(threads[0..started], slots[0..started], &end);
         // A caller waiting on this session hears the fault. Without this it learns only that the
         // socket closed, which reads the same as a guest that finished its work.
         if (held) |one| {
@@ -581,7 +663,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []cons
 
     // Every other CPU leaves its loop before anything else happens. A CPU inside the hypervisor is
     // one whose registers cannot be read and whose devices are still being served.
-    stopOthers(threads[0..started], &end);
+    stopOthers(threads[0..started], slots[0..started], &end);
 
     if (held) |one| {
         one.lost(if (one.asked_stop) .was_asked else host.endingOf(reason));

@@ -296,6 +296,18 @@ pub fn share(self: *Client, name: []const u8, at: []const u8, writable: bool) Er
     return self.hearAboutShare();
 }
 
+/// Deny a host path across every directory this session offers.
+pub fn deny(self: *Client, path: []const u8) Error!void {
+    if (path.len > wire.max_text) return Error.Unreadable;
+    try self.say(.{ .tag = .rule, .reason = .denied, .text = path });
+}
+
+/// Keep a host path readable but refuse changes to it across every directory this session offers.
+pub fn readOnly(self: *Client, path: []const u8) Error!void {
+    if (path.len > wire.max_text) return Error.Unreadable;
+    try self.say(.{ .tag = .rule, .reason = .read_only, .text = path });
+}
+
 /// Take one back. Whatever the guest still holds open on it stops working, which is what a directory
 /// offered for one piece of work has to do when that work is over.
 pub fn unshare(self: *Client, name: []const u8) Error!void {
