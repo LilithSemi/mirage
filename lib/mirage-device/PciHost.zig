@@ -89,7 +89,23 @@ pub const Capabilities = struct {
     /// capability. A driver reads the negotiated payload size out of this one, and an engine that
     /// sizes its transfers by it has nothing to size them by without it.
     express: ?Express = null,
+    msix: ?Msix = null,
+    /// Vendor capabilities, each given as the bytes that follow the id and next bytes. The first
+    /// of them is the length of the whole capability.
+    vendor: []const []const u8 = &.{},
 };
+
+/// Where the message table and its pending bits sit. Both are offsets into one region.
+pub const Msix = struct {
+    vectors: u11,
+    bar: u3,
+    table: u32,
+    pending: u32,
+};
+
+/// The message control bits a guest may set.
+pub const msix_enable: u16 = 0x8000;
+pub const msix_function_mask: u16 = 0x4000;
 
 /// What the pci express capability says about the function and its link.
 pub const Express = struct {
@@ -109,11 +125,14 @@ pub const Express = struct {
 const pm_cap_at: u64 = 0x40;
 const msi_cap_at: u64 = 0x48;
 const express_cap_at: u64 = 0x60;
+const msix_cap_at: u64 = 0x74;
+const vendor_cap_at: u64 = 0x80;
 
 /// How long each one is, which is what bounds the registers a guest may read inside it.
 const pm_cap_len: u64 = 0x08;
 const msi_cap_len: u64 = 0x10;
 const express_cap_len: u64 = 0x14;
+const msix_cap_len: u64 = 0x0c;
 
 functions: [max_functions]?Function = @splat(null),
 /// What the guest has written that the bridge keeps: the command word, where firmware put each
@@ -152,6 +171,7 @@ pub const State = struct {
     msi_control: u16 = 0,
     msi_address: u64 = 0,
     msi_data: u16 = 0,
+    msix_control: u16 = 0,
     /// Which power state the guest put the function in. Nothing changes with it.
     power_state: u2 = 0,
     /// The device control word, which is where the payload size a link negotiated ends up. The
@@ -223,6 +243,11 @@ pub fn add(self: *PciHost, one: Function) bool {
     self.functions[slot] = one;
     self.state[slot] = .{};
     return true;
+}
+
+/// Which slot the function at this address took, or nothing.
+pub fn slotAt(self: *const PciHost, at: Address) ?usize {
+    return self.slotOf(0, at.device, at.function);
 }
 
 /// Where firmware placed a region, or nothing when it has not placed one yet.
@@ -341,9 +366,8 @@ fn word(self: *PciHost, slot: usize, reg: u64) u32 {
 /// Where the chain starts, or nothing for a function with no capabilities at all.
 fn firstCapability(which: Capabilities) ?u32 {
     if (which.power_management) return pm_cap_at;
-    if (which.msi) return msi_cap_at;
-    if (which.express != null) return express_cap_at;
-    return null;
+    const next = nextCapability(which, 0);
+    return if (next == 0) null else next;
 }
 
 /// What the capability at this offset points at: the next one that is there, or nothing where the
@@ -352,7 +376,39 @@ fn firstCapability(which: Capabilities) ?u32 {
 fn nextCapability(which: Capabilities, from: u64) u32 {
     if (from < msi_cap_at and which.msi) return msi_cap_at;
     if (from < express_cap_at and which.express != null) return express_cap_at;
+    if (from < msix_cap_at and which.msix != null) return msix_cap_at;
+    var at: u64 = vendor_cap_at;
+    for (which.vendor) |body| {
+        if (from < at) return @intCast(at);
+        at += vendorLen(body);
+    }
     return 0;
+}
+
+fn vendorLen(body: []const u8) u64 {
+    return std.mem.alignForward(u64, 2 + body.len, 4);
+}
+
+fn vendorWord(which: Capabilities, reg: u64) ?u32 {
+    var at: u64 = vendor_cap_at;
+    for (which.vendor) |body| {
+        const length = vendorLen(body);
+        if (reg >= at and reg < at + length) {
+            var value: u32 = 0;
+            for (0..4) |index| {
+                const offset = reg - at + index;
+                const byte: u8 = switch (offset) {
+                    0 => 0x09,
+                    1 => @intCast(nextCapability(which, at)),
+                    else => if (offset - 2 < body.len) body[@intCast(offset - 2)] else 0,
+                };
+                value |= @as(u32, byte) << @intCast(index * 8);
+            }
+            return value;
+        }
+        at += length;
+    }
+    return null;
 }
 
 /// One dword of a capability, or nothing where the register belongs to no capability.
@@ -400,7 +456,18 @@ fn capabilityWord(one: Function, held: State, reg: u64) ?u32 {
         }
     }
 
-    return null;
+    if (which.msix) |msix| {
+        if (reg >= msix_cap_at and reg < msix_cap_at + msix_cap_len) {
+            return switch (reg - msix_cap_at) {
+                0x00 => @as(u32, held.msix_control | (msix.vectors - 1)) << 16 |
+                    nextCapability(which, msix_cap_at) << 8 | 0x11,
+                0x04 => msix.table | msix.bar,
+                else => msix.pending | msix.bar,
+            };
+        }
+    }
+
+    return vendorWord(which, reg);
 }
 
 /// Link status bit thirteen, the data link layer saying the link is up.
@@ -462,12 +529,18 @@ fn write(ctx: *anyopaque, offset: u64, size: Bus.Size, value: u64) void {
         }
         return;
     }
-    if (capabilityWrite(one, held, aligned, narrow)) return;
+    if (capabilityWrite(one, held, aligned, merged(one, held.*, reg, size, narrow))) {
+        if (one.capabilities.msix != null and aligned == msix_cap_at) configured(one);
+        return;
+    }
 
     switch (aligned) {
         // Only the bits a guest is allowed to set. The rest of the word is status, which is read
         // only here.
-        0x04 => held.command = @truncate(narrow & command_writable),
+        0x04 => {
+            held.command = @truncate(narrow & command_writable);
+            configured(one);
+        },
         0x30 => {
             if (one.rom_size == 0) return;
             const mask: u32 = @truncate(~(@as(u64, one.rom_size) - 1));
@@ -475,6 +548,21 @@ fn write(ctx: *anyopaque, offset: u64, size: Bus.Size, value: u64) void {
         },
         else => {},
     }
+}
+
+/// A guest may write part of a capability register, and the rest of it stays as it was.
+fn merged(one: Function, held: State, reg: u64, size: Bus.Size, value: u32) u32 {
+    const bytes: u64 = @backingInt(size);
+    if (bytes >= 4) return value;
+    const old = capabilityWord(one, held, reg & ~@as(u64, 3)) orelse return value;
+    const shift: u5 = @intCast((reg & 3) * 8);
+    const mask = ((@as(u32, 1) << @intCast(bytes * 8)) - 1) << shift;
+    return (old & ~mask) | ((value << shift) & mask);
+}
+
+fn configured(one: Function) void {
+    const handler = one.handler orelse return;
+    if (handler.vtable.configured) |tell_it| tell_it(handler.ctx);
 }
 
 /// Which command bits a guest may set: memory space, bus master, and interrupt disable.
@@ -512,6 +600,11 @@ fn capabilityWrite(one: Function, held: *State, aligned: u64, narrow: u32) bool 
         return true;
     }
 
+    if (which.msix != null and aligned == msix_cap_at) {
+        held.msix_control = @truncate((narrow >> 16) & (msix_enable | msix_function_mask));
+        return true;
+    }
+
     if (which.express != null and aligned >= express_cap_at and
         aligned < express_cap_at + express_cap_len)
     {
@@ -537,6 +630,8 @@ pub const Regions = struct {
     pub const VTable = struct {
         read: *const fn (ctx: *anyopaque, region: usize, offset: u64, size: Bus.Size) u64,
         write: *const fn (ctx: *anyopaque, region: usize, offset: u64, size: Bus.Size, value: u64) void,
+        /// The guest changed the command word or the message control word.
+        configured: ?*const fn (ctx: *anyopaque) void = null,
     };
 };
 
@@ -751,6 +846,33 @@ const glacier: Function = .{
 
 fn ecam(dev: u5, fun: u3, reg: u64) u64 {
     return (@as(u64, dev) << 15) | (@as(u64, fun) << 12) | reg;
+}
+
+test "a function lists msix and its vendor capabilities" {
+    var host: PciHost = .{};
+    const body = [_]u8{ 16, 1, 0, 0, 0, 0, 0x10, 0, 0, 0, 0x38, 0, 0, 0 };
+    var one = glacier;
+    one.capabilities = .{
+        .msix = .{ .vectors = 3, .bar = 0, .table = 0x800, .pending = 0xc00 },
+        .vendor = &.{&body},
+    };
+    try std.testing.expect(host.add(one));
+    var devices = [_]Bus.Device{host.device(0)};
+    var bus: Bus = .{ .devices = &devices };
+
+    const msix = bus.read(ecam(1, 0, 0x34), .byte);
+    try testing.expectEqual(@as(u64, 0x11), bus.read(ecam(1, 0, msix), .byte));
+    try testing.expectEqual(@as(u64, 2), bus.read(ecam(1, 0, msix + 2), .half));
+    try testing.expectEqual(@as(u64, 0x800), bus.read(ecam(1, 0, msix + 4), .word));
+    bus.write(ecam(1, 0, msix + 2), .half, 0x8000);
+    try testing.expectEqual(@as(u64, 0x8002), bus.read(ecam(1, 0, msix + 2), .half));
+    bus.write(ecam(1, 0, msix + 3), .byte, 0x40);
+    try testing.expectEqual(@as(u64, 0x4002), bus.read(ecam(1, 0, msix + 2), .half));
+
+    const vendor = bus.read(ecam(1, 0, msix + 1), .byte);
+    try testing.expectEqual(@as(u64, 0x09), bus.read(ecam(1, 0, vendor), .byte));
+    try testing.expectEqual(@as(u64, 0), bus.read(ecam(1, 0, vendor + 1), .byte));
+    try testing.expectEqual(@as(u64, 16), bus.read(ecam(1, 0, vendor + 2), .byte));
 }
 
 test "a slot with nothing in it reads all ones" {
