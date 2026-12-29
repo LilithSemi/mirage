@@ -400,6 +400,10 @@ pub fn build(b: *std.Build) void {
         // Where the virtio devices sit: in windows of their own, or as functions on a pci bridge.
         const virtio = b.option([]const u8, "virtio", "mmio or pci") orelse "mmio";
         boot_options.addOption([]const u8, "virtio", virtio);
+        // Gives the guest a virtio gpu to draw its console on. Needs a kernel with the driver built
+        // in, which is a module by default.
+        const gpu_on = b.option(bool, "gpu", "Give the guest a virtio gpu") orelse false;
+        boot_options.addOption(bool, "gpu", gpu_on);
         // Checking the root block by block needs the verity target and the command line
         // device builder in the kernel, both of which are modules by default.
         const verity = b.option(bool, "verity", "Check the erofs root against a hash tree") orelse false;

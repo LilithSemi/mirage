@@ -66,7 +66,10 @@ const tap_host: u32 = 0x0202_000a;
 const loopback: u32 = 0x0100_007f;
 
 /// Whether the virtio devices are functions on the bridge and interrupt by message.
-const virtio_pci = std.mem.eql(u8, options.virtio, "pci");
+const virtio_pci = std.mem.eql(u8, options.virtio, "pci") or gpu_on;
+
+/// Whether the guest draws its console on a virtio gpu, which only the bridge carries.
+const gpu_on = options.gpu;
 
 /// Whether the guest is given a pci host bridge. Needs a kernel with the generic host bridge
 /// driver built in, so it is a gate of its own.
@@ -201,11 +204,11 @@ const Wiring = struct {
     services: []device.Service,
     bridge: *device.PciHost,
     messages: *Messages,
-    functions: [5]device.virtio.Pci = undefined,
+    functions: [6]device.virtio.Pci = undefined,
     on_bus: usize = 1,
     serviced: usize = 0,
 
-    fn add(self: *Wiring, window: device.Device, transport: *device.virtio.Transport, work: device.Service) void {
+    fn add(self: *Wiring, window: ?device.Device, transport: *device.virtio.Transport, work: device.Service) void {
         var served = work;
         if (virtio_pci) {
             std.debug.assert(self.functions[self.serviced].attach(
@@ -216,7 +219,7 @@ const Wiring = struct {
             ));
             served.intid = null;
         } else {
-            self.devices[self.on_bus] = window;
+            self.devices[self.on_bus] = window.?;
             self.on_bus += 1;
         }
         self.services[self.serviced] = served;
@@ -477,6 +480,9 @@ test "a real linux kernel boots far enough to speak" {
             cmdline
         else if (erofs_root)
             "console=ttyAMA0 earlycon=pl011,0x9000000 root=/dev/vda rootfstype=erofs ro init=/init"
+        else if (gpu_on)
+            // The first console draws on the screen, and the last one is what `init` talks to.
+            "console=tty0 console=ttyAMA0 earlycon=pl011,0x9000000 nokaslr"
         else
             "console=ttyAMA0 earlycon=pl011,0x9000000 nokaslr",
         .ram_base = ram_base,
@@ -687,7 +693,7 @@ test "a real linux kernel boots far enough to speak" {
     defer if (translator) |*each| each.deinit();
 
     var devices: [10]device.Device = undefined;
-    var services: [5]device.Service = undefined;
+    var services: [6]device.Service = undefined;
     devices[0] = serial.device(uart_base);
     var messages: Messages = .{ .vm = &machine.vm };
     var wiring: Wiring = .{ .devices = &devices, .services = &services, .bridge = &bridge, .messages = &messages };
@@ -705,6 +711,10 @@ test "a real linux kernel boots far enough to speak" {
         wiring.add(shared_fs.device(arm64.fdt.fs_base), &shared_fs.transport, shared_fs.service(arm64.fdt.fs_intid));
     }
     var on_bus = wiring.on_bus;
+    var picture: device.virtio.Gpu = undefined;
+    picture.init(gpa, .{});
+    defer picture.deinit();
+    if (gpu_on) wiring.add(null, &picture.transport, picture.service());
     const serviced = wiring.serviced;
     if (chip_on) {
         // The chip answers reads and writes only, so it goes on the bus and needs no service.
@@ -965,6 +975,22 @@ test "a real linux kernel boots far enough to speak" {
         try std.testing.expect(std.mem.indexOf(u8, log, "virtio-pci 0000:00:02.0") != null);
         try std.testing.expect(messages.sent > 0);
         try std.testing.expectEqual(@as(usize, 0), messages.failed);
+    }
+
+    if (gpu_on) {
+        try std.testing.expect(std.mem.indexOf(u8, log, "Initialized virtio_gpu") != null);
+        try std.testing.expect(picture.transfers > 0);
+        try std.testing.expect(picture.flushes > 0);
+        try std.testing.expectEqual(@as(u64, 0), picture.refused);
+
+        // Some of the console's text is in the picture, past the byte no layout shows.
+        const screen = picture.shown().?;
+        var lit: usize = 0;
+        var at: usize = 0;
+        while (at < screen.pixels.len) : (at += 4) {
+            if (!std.mem.allEqual(u8, screen.pixels[at..][0..3], 0)) lit += 1;
+        }
+        try std.testing.expect(lit > 0);
     }
 
     // The timer reached the guest through the interrupt controller. Without the
