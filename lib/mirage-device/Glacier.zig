@@ -467,7 +467,8 @@ pub const Build = struct {
     pub const kc705: Build = .{
         .window = .{ .at = 0x8000_0000, .len = 32 * 1024 * 1024 },
         .pool = .{ .at = 0x8000_0000, .len = 512 * 1024 * 1024 },
-        .core = Core.gc1mi,
+        // The tier Ross picked for the demo: eight lanes and a program four times the aperture.
+        .core = Core.gc1s,
         .speed = gen2,
         .dram = 512 * 1024 * 1024,
         // Workgroup memory, which the board carries and the two other PCIe builds do not. A
@@ -516,7 +517,8 @@ pub const Build = struct {
     }
 
     pub fn programWords(self: Build) usize {
-        return if (self.core == null) 0 else Core.max_program_words;
+        const shape = self.core orelse return 0;
+        return shape.program_words;
     }
 
     pub fn scratchBytes(self: Build) usize {
@@ -2793,7 +2795,7 @@ test "the prototype shape is the card this runner always had" {
     try testing.expectEqual(@as(u64, prototype_fabric_size), shape.fabricSize());
     try testing.expectEqual(@as(u64, prototype_display_at), shape.displayAt());
     try testing.expectEqual(@as(u64, prototype_pool_at), shape.poolAt());
-    try testing.expectEqual(@as(usize, Core.max_program_words), shape.programWords());
+    try testing.expectEqual(@as(usize, Core.aperture_words), shape.programWords());
     try testing.expectEqual(@as(usize, 16 * 8192), shape.scratchBytes());
 
     // And the board, which is the card the gateware is built for. Both are cards someone could
@@ -2876,7 +2878,7 @@ test "a card is placed where its shape says, and nothing else places it" {
     // smallest pair that still names every block the board has.
     const shape = try Build.parse("board=chenega-v1-ax7203,windowsize=16K,dram=16K,res=64x32");
     var fabric: [0x4000]u8 = @splat(0);
-    var program: [Core.max_program_words]u32 = @splat(0);
+    var program: [Core.aperture_words]u32 = @splat(0);
     var scratch: [16 * 8192]u8 = @splat(0);
 
     // What a runner allocates comes from the shape, so these three are what it would have asked
@@ -2929,5 +2931,5 @@ test "a flip moves the scanout at the next frame, the way the gateware takes it"
     try testing.expectEqual(@as(u64, 1), one.flips);
 
     // And a driver reads back where it put it.
-    try testing.expectEqual(@as(u64, Fixture.fabric_at + 32), one.displayWord(one.display_at + displays_at + 0x1c).?);
+    try testing.expectEqual(@as(u32, Fixture.fabric_at + 32), one.displayWord(one.display_at + displays_at + 0x1c).?);
 }

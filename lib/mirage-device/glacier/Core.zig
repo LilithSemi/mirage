@@ -73,7 +73,11 @@ pub const window_size = 0x1_0000;
 /// Where the instruction aperture starts in the window, and the words it can address. A build may
 /// hold fewer than it can address, which is what the program words register is for.
 pub const program_at = 0x8000;
-pub const max_program_words = program_at / 4;
+pub const aperture_words = program_at / 4;
+
+/// The largest program any profile holds. A core with more words than the aperture addresses
+/// reaches the rest a page at a time, so the aperture stays the size it always was.
+pub const max_program_words = 65536;
 
 /// Resident warps a core can be built with. The debug selector carries five bits for a warp, and
 /// no profile asks for more than this.
@@ -112,6 +116,9 @@ pub const reg = struct {
     pub const fault_warp = 0x3c;
     pub const launch_arg0 = 0x40;
     pub const program_words = 0x84;
+    /// Which page of the program the aperture shows. A core whose program fits the aperture
+    /// ignores it, because page zero is the whole of one.
+    pub const program_page = 0x88;
     /// The debug block, which sits above the launch arguments and not inside them. Sixteen
     /// arguments fill 0x40 through 0x7c, so these start past the last register below them and
     /// leave 0x88 and 0x8c free.
@@ -166,6 +173,9 @@ pub const Shape = struct {
     lanes: u8,
     /// Lanes one vector instruction covers.
     width: u8,
+    /// Words of program the core holds. The aperture addresses 8192 of them whatever the build,
+    /// so a core with more reaches the rest through the page register.
+    program_words: u32 = aperture_words,
     /// Bytes of private scratch each warp owns. A kernel reads the size rather than assuming it,
     /// so it is not part of the kernel ABI. Every board carves the resident warp count times
     /// eight kilobytes off the top of its largest memory, which is where this number comes from.
@@ -185,9 +195,9 @@ pub const gc1mi: Shape = .{ .warps = 16, .lanes = 4, .width = 4 };
 /// The warp width is what a kernel is compiled against, so a kernel built for one width does not
 /// run on another. The resident warp count is not: it changes how much latency a core hides.
 pub const gc1n: Shape = .{ .warps = 4, .lanes = 4, .width = 4 };
-pub const gc1s: Shape = .{ .warps = 8, .lanes = 8, .width = 8 };
-pub const gc1f: Shape = .{ .warps = 8, .lanes = 16, .width = 16 };
-pub const gc1ma: Shape = .{ .warps = 16, .lanes = 16, .width = 16 };
+pub const gc1s: Shape = .{ .warps = 8, .lanes = 8, .width = 8, .program_words = 32768, .scratch_per_warp = 16384 };
+pub const gc1f: Shape = .{ .warps = 8, .lanes = 16, .width = 16, .program_words = 32768, .scratch_per_warp = 32768 };
+pub const gc1ma: Shape = .{ .warps = 16, .lanes = 16, .width = 16, .program_words = 65536, .scratch_per_warp = 32768 };
 
 /// The profile of this name, spelled the way `devices.nix` spells it. A name that is not one of
 /// these is a core nobody builds.
@@ -209,6 +219,9 @@ shape: Shape,
 /// The instruction aperture. The caller owns it, and a build may hold fewer words than the
 /// aperture addresses.
 program: []u32,
+/// Which page of the program the aperture shows. Reset selects the first, which is the whole
+/// program on a core that holds no more than the aperture addresses.
+program_page: u32 = 0,
 /// The private scratch, one slice of `scratch_per_warp` bytes per warp. Nothing on the bus can
 /// reach it, so the debug peek is the only way a host sees a spill.
 scratch: []u8 = &.{},
@@ -417,13 +430,24 @@ fn programWords(self: *const Core) u32 {
     return @intCast(self.program.len);
 }
 
+/// Pages the program takes, which is one for a program the aperture covers whole.
+fn programPages(self: *const Core) u32 {
+    const words: u32 = @intCast(self.program.len);
+    return @max(1, (words + aperture_words - 1) / aperture_words);
+}
+
+/// The word of the program an aperture offset names, through the page the core is set to.
+fn programIndex(self: *const Core, offset: u64) u64 {
+    return @as(u64, self.program_page) * aperture_words + offset;
+}
+
 /// One word of the window. Everything the window does not decode reads zero, the write only
 /// registers included.
 pub fn read(self: *Core, within: u64) u32 {
     std.debug.assert(within < window_size);
 
     if (within >= program_at) {
-        const word = (within - program_at) / 4;
+        const word = self.programIndex((within - program_at) / 4);
         if (word >= self.program.len) return 0;
         return self.program[@intCast(word)];
     }
@@ -457,6 +481,7 @@ pub fn read(self: *Core, within: u64) u32 {
         reg.watch_data => self.watch_data,
         reg.watch_fired => self.watch_fired,
         reg.program_words => self.programWords(),
+        reg.program_page => self.program_page,
         else => 0,
     };
 }
@@ -467,7 +492,7 @@ pub fn write(self: *Core, within: u64, value: u32) void {
     std.debug.assert(within < window_size);
 
     if (within >= program_at) {
-        const word = (within - program_at) / 4;
+        const word = self.programIndex((within - program_at) / 4);
         // The aperture addresses more words than a build need hold. A write past what this one
         // holds lands nowhere, which is the trap the program words register exists to close.
         if (word >= self.program.len) return;
@@ -502,6 +527,11 @@ pub fn write(self: *Core, within: u64, value: u32) void {
         reg.launch_mask => self.staged.lanes = value,
         reg.workgroup_base => self.staged.workgroup_base = value,
         reg.grid_dim => self.staged.grid_dim = value,
+        // A page the program does not have is refused and the register keeps what it had, so a
+        // host cannot point the aperture at words the core was never built with.
+        reg.program_page => if (value < self.programPages()) {
+            self.program_page = value;
+        },
         reg.debug_select => self.select = value,
         reg.halt_on_fault => self.halt_on_fault = value & 1 != 0,
         reg.scratch_at => self.peek_at = value,
@@ -1245,4 +1275,67 @@ const threaded_tests = if (!threaded) struct {} else struct {
 
 test {
     _ = threaded_tests;
+}
+
+test "the aperture shows one page of a program larger than it addresses" {
+    // A gc1.s program is four times what the aperture reaches, so a host loads it a page at a
+    // time. Word i of the aperture is program word page * 8192 + i, for reads and for writes.
+    var words: [4 * aperture_words]u32 = @splat(0);
+    var one: Core = .{ .shape = gc1s, .program = &words };
+
+    try testing.expectEqual(@as(u32, 4 * aperture_words), one.read(reg.program_words));
+    try testing.expectEqual(@as(u32, 0), one.read(reg.program_page));
+
+    // The same aperture word reaches a different program word on each page.
+    for (0..4) |page| {
+        one.write(reg.program_page, @intCast(page));
+        try testing.expectEqual(@as(u32, @intCast(page)), one.read(reg.program_page));
+        one.write(program_at, 0x1000 + @as(u32, @intCast(page)));
+    }
+    for (0..4) |page| {
+        try testing.expectEqual(0x1000 + @as(u32, @intCast(page)), words[page * aperture_words]);
+    }
+
+    // The last word of the last page is the last word of the program.
+    one.write(reg.program_page, 3);
+    one.write(program_at + 4 * (aperture_words - 1), 0xabcd);
+    try testing.expectEqual(@as(u32, 0xabcd), words[words.len - 1]);
+
+    // A page the program does not have is refused, and the register keeps what it had.
+    one.write(reg.program_page, 4);
+    try testing.expectEqual(@as(u32, 3), one.read(reg.program_page));
+}
+
+test "a core the aperture covers whole has one page and keeps it" {
+    // A gc1.mi program fits the aperture, so page zero is the whole of it. The driver writes zero
+    // there before a one page load, which has to be taken rather than refused.
+    var words: [aperture_words]u32 = @splat(0);
+    var one: Core = .{ .shape = gc1mi, .program = &words };
+
+    try testing.expectEqual(@as(u32, aperture_words), one.read(reg.program_words));
+    one.write(reg.program_page, 0);
+    try testing.expectEqual(@as(u32, 0), one.read(reg.program_page));
+
+    one.write(reg.program_page, 1);
+    try testing.expectEqual(@as(u32, 0), one.read(reg.program_page));
+}
+
+test "a profile carries the program and the scratch its tier was built with" {
+    // From `config.dart`, through Glacier. The spill space doubles with the lane count, so a
+    // wider core needs more of it for the same kernel.
+    try testing.expectEqual(@as(u32, 8192), gc1n.program_words);
+    try testing.expectEqual(@as(u32, 8192), gc1n.scratch_per_warp);
+    try testing.expectEqual(@as(u32, 8192), gc1mi.program_words);
+    try testing.expectEqual(@as(u32, 8192), gc1mi.scratch_per_warp);
+    try testing.expectEqual(@as(u32, 32768), gc1s.program_words);
+    try testing.expectEqual(@as(u32, 16384), gc1s.scratch_per_warp);
+    try testing.expectEqual(@as(u32, 32768), gc1f.program_words);
+    try testing.expectEqual(@as(u32, 32768), gc1f.scratch_per_warp);
+    try testing.expectEqual(@as(u32, 65536), gc1ma.program_words);
+    try testing.expectEqual(@as(u32, 32768), gc1ma.scratch_per_warp);
+
+    // The demo tier: eight lanes, eight resident warps, one warp width.
+    try testing.expectEqual(@as(u8, 8), gc1s.lanes);
+    try testing.expectEqual(@as(u8, 8), gc1s.width);
+    try testing.expectEqual(@as(u8, 8), gc1s.warps);
 }
