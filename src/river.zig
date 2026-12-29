@@ -114,7 +114,7 @@ pub fn create(gpa: std.mem.Allocator, soc: platform.Soc, board: platform.Board, 
     self.ram_store = .{ .bytes = ram, .writable = true };
     self.flash = .{ .store = flash_bytes };
     self.plic = .{ .sources = platform.plic_sources, .contexts = 2 };
-    self.uart = .{ .sink = sink };
+    self.uart = .{ .sink = sink, .shift = platform.uart_shift };
     self.sdio = .{ .blocks = card_bytes.len / card_block, .image = card_bytes, .memory = &self.memory };
     std.debug.assert(platform.find(soc, "sdhci").?.len == device.Sdio.len);
 
@@ -620,7 +620,7 @@ test "weir's first stage prints its banner from a flash image" {
     const machine = try Machine.create(testing.allocator, .delta_v1, .ulx3s, .{ .image = image }, &sink.writer);
     defer machine.destroy();
     // The first line the first stage prints is its own string, which is what a gate may expect.
-    machine.uart.watch = "Weir FSBL: DDR bring-up + main load";
+    machine.uart.watch = "Weir FSBL: memory bring-up + main load";
 
     var watcher: Watcher = .{ .heard = &machine.uart.said };
     const reason = machine.go(gate_instructions, watcher.host()) catch |err| {
@@ -649,8 +649,8 @@ test "weir's firmware reaches its self test and finds no block device in an empt
     defer machine.destroy();
     // The firmware prints the first line through a call into machine mode and back, so hearing it
     // means the trap vector, the call and the return all worked. With nothing in the reader it then
-    // has nothing to boot, and it says so as its last line.
-    machine.uart.watch = "[weir] no bootable payload found, halting";
+    // starts the shell that ships in the firmware.
+    machine.uart.watch = "Weir Shell";
 
     var watcher: Watcher = .{ .heard = &machine.uart.said };
     const reason = try machine.go(gate_instructions * 10, watcher.host());

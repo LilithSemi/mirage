@@ -89,6 +89,8 @@ const msr_connected: u8 = msr_cts | msr_dsr | msr_carrier;
 const lcr_dlab: u8 = 0x80;
 
 sink: *std.Io.Writer,
+/// How far apart the registers sit, as `reg-shift` in a device tree gives it.
+shift: u2 = 0,
 /// Bytes somebody typed that the guest has not read. A console nobody can type at is a console
 /// a shell cannot be used from, so the port holds what arrives until the guest asks for it.
 typed: [input_room]u8 = @splat(0),
@@ -130,7 +132,7 @@ divisor_high: u8 = 0,
 pub fn device(self: *Uart16550, port: u64) Bus.Device {
     return .{
         .base = port,
-        .len = len,
+        .len = @as(u64, len) << self.shift,
         .ctx = self,
         .vtable = &.{ .read = Uart16550.read, .write = Uart16550.write },
     };
@@ -179,7 +181,7 @@ fn poll(ctx: *anyopaque, memory: *GuestMemory) Service.Error!bool {
 fn read(ctx: *anyopaque, offset: u64, size: Bus.Size) u64 {
     _ = size;
     const self: *Uart16550 = @ptrCast(@alignCast(ctx));
-    return switch (offset) {
+    return switch (offset >> self.shift) {
         reg.lsr => lsr_ready | (if (self.held > 0) lsr_data else 0),
         reg.thr => if (self.dlab()) self.divisor_low else self.take(),
         reg.ier => if (self.dlab()) self.divisor_high else self.ier,
@@ -226,7 +228,7 @@ fn hear(self: *@This(), byte: u8) void {
 fn write(ctx: *anyopaque, offset: u64, size: Bus.Size, value: u64) void {
     _ = size;
     const self: *Uart16550 = @ptrCast(@alignCast(ctx));
-    switch (offset) {
+    switch (offset >> self.shift) {
         reg.thr => if (self.dlab()) {
             self.divisor_low = @truncate(value);
         } else {
@@ -273,6 +275,19 @@ test "the line status register reports the transmitter ready" {
     var devices = [_]Bus.Device{uart.device(0x3f8)};
     var bus: Bus = .{ .devices = &devices };
     try testing.expectEqual(@as(u64, 0x60), bus.read(0x3f8 + 5, .byte));
+}
+
+test "a register shift spreads the registers four bytes apart" {
+    var buf: [16]u8 = undefined;
+    var sink = std.Io.Writer.fixed(&buf);
+    var uart: Uart16550 = .{ .sink = &sink, .shift = 2 };
+    var devices = [_]Bus.Device{uart.device(0x1000)};
+    var bus: Bus = .{ .devices = &devices };
+
+    try testing.expectEqual(@as(u64, len * 4), devices[0].len);
+    try testing.expectEqual(@as(u64, 0x60), bus.read(0x1000 + 5 * 4, .word));
+    bus.write(0x1000, .word, 'W');
+    try testing.expectEqualSlices(u8, "W", sink.buffered());
 }
 
 test "the uart service reports the transmit interrupt" {

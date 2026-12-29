@@ -23,6 +23,9 @@ pub const Entry = struct {
     irq: u32 = 0,
 };
 
+/// `reg-shift` of the uart node: its registers sit four bytes apart.
+pub const uart_shift = 2;
+
 /// Sources the controller is built with.
 pub const plic_sources = 5;
 
