@@ -307,10 +307,10 @@ test "guest ring addresses that overflow are refused" {
     var memory = f.memory();
     var q = f.queue();
     q.descriptor = std.math.maxInt(u64) - 1;
-    try std.testing.expectError(error.BadDescriptor, q.descriptorAt(&memory, 1));
+    try testing.expectError(error.BadDescriptor, q.descriptorAt(&memory, 1));
     q.available = std.math.maxInt(u64);
-    try std.testing.expectError(error.BadDescriptor, q.next(&memory));
+    try testing.expectError(error.BadDescriptor, q.next(&memory));
     try std.testing.expect(!q.waiting(&memory));
     q.used = std.math.maxInt(u64);
-    try std.testing.expectError(error.BadDescriptor, q.complete(&memory, 0, 0));
+    try testing.expectError(error.BadDescriptor, q.complete(&memory, 0, 0));
 }
