@@ -89,6 +89,7 @@ pub const virtio = struct {
     pub const Queue = @import("mirage-device/virtio/Queue.zig");
     pub const Mmio = @import("mirage-device/virtio/Mmio.zig");
     pub const Transport = @import("mirage-device/virtio/Transport.zig");
+    pub const Pci = @import("mirage-device/virtio/Pci.zig");
     pub const Block = @import("mirage-device/virtio/Block.zig");
     pub const Fs = @import("mirage-device/virtio/Fs.zig");
     pub const Vsock = @import("mirage-device/virtio/Vsock.zig");
@@ -116,6 +117,7 @@ test {
     _ = virtio.Queue;
     _ = virtio.Mmio;
     _ = virtio.Transport;
+    _ = virtio.Pci;
     _ = virtio.Block;
     _ = virtio.Fs;
     _ = virtio.Vsock;
