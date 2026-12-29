@@ -10,11 +10,14 @@ pub const Register = registers.Register;
 /// `lib/mirage-arm64/platform.zig` does for the architecture Mirage runs on.
 pub const platform = @import("mirage-riscv64/platform.zig");
 
+pub const Board = @import("mirage-riscv64/Board.zig");
+
 pub const csr = @import("mirage-riscv64/csr.zig");
 
 test {
     _ = registers;
     _ = Register;
     _ = platform;
+    _ = Board;
     _ = csr;
 }

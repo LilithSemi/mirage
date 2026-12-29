@@ -1,0 +1,369 @@
+//! A River board as its device tree describes it.
+
+const std = @import("std");
+const dtree = @import("dtree");
+const device = @import("mirage-device");
+const testing = @import("mirage-testing");
+
+const Board = @This();
+
+pub const Kind = enum { maskrom, flash, sram, clint, plic, uart, sdhci };
+
+pub const Window = struct {
+    base: u64,
+    len: u64,
+
+    fn overlaps(self: Window, other: Window) bool {
+        return self.base < other.base + other.len and other.base < self.base + self.len;
+    }
+};
+
+pub const Entry = struct { kind: Kind, window: Window, irq: u32 = 0, shift: u2 = 0 };
+
+pub const max_entries = 16;
+pub const max_skipped = 32;
+const max_depth = 8;
+
+/// The interrupts the controller's two contexts drive, machine first.
+const contexts = [_]u32{ 0xb, 0x9 };
+
+ram: Window,
+entries: [max_entries]Entry,
+count: usize,
+/// Devices of the tree with no model here. The names point into the blob.
+skipped: [max_skipped][]const u8,
+skipped_count: usize,
+plic_sources: u32,
+/// Where the first stage and the firmware start in the flash.
+fsbl_offset: u64,
+firmware_offset: ?u64,
+
+pub const Error = error{
+    BadTree,
+    NoMemory,
+    NoFlash,
+    NoClint,
+    NoPlic,
+    NoFsbl,
+    BadContexts,
+    BadInterrupt,
+    BadWindow,
+    TooManyDevices,
+};
+
+const Node = struct {
+    name: []const u8 = "",
+    address_cells: u32 = 2,
+    size_cells: u32 = 1,
+    compatible: []const u8 = "",
+    device_type: []const u8 = "",
+    label: []const u8 = "",
+    reg: []const u8 = "",
+    interrupts: []const u8 = "",
+    extended: []const u8 = "",
+    reg_shift: u32 = 0,
+    ndev: u32 = 0,
+
+    fn is(self: Node, name: []const u8) bool {
+        var each = std.mem.splitScalar(u8, self.compatible, 0);
+        while (each.next()) |one| if (std.mem.eql(u8, one, name)) return true;
+        return false;
+    }
+};
+
+fn cell(value: []const u8, index: usize) ?u32 {
+    if (value.len < (index + 1) * 4) return null;
+    return std.mem.readInt(u32, value[index * 4 ..][0..4], .big);
+}
+
+fn number(value: []const u8, at: usize, cells: u32) Error!u64 {
+    if (cells < 1 or cells > 2) return error.BadTree;
+    var result: u64 = 0;
+    for (0..cells) |index| result = result << 32 | (cell(value, at + index) orelse return error.BadTree);
+    return result;
+}
+
+fn window(node: Node, parent: Node) Error!Window {
+    const base = try number(node.reg, 0, parent.address_cells);
+    const len = try number(node.reg, parent.address_cells, parent.size_cells);
+    if (len == 0) return error.BadWindow;
+    _ = std.math.add(u64, base, len) catch return error.BadWindow;
+    return .{ .base = base, .len = len };
+}
+
+pub fn parse(blob: []const u8) Error!Board {
+    const reader = dtree.Reader.initBuffer(blob) catch return error.BadTree;
+    var walk = reader.nodeIterator();
+    var stack: [max_depth]Node = undefined;
+    var depth: usize = 0;
+
+    var self: Board = .{
+        .ram = .{ .base = 0, .len = 0 },
+        .entries = undefined,
+        .count = 0,
+        .skipped = undefined,
+        .skipped_count = 0,
+        .plic_sources = 0,
+        .fsbl_offset = 0,
+        .firmware_offset = null,
+    };
+    var fsbl: ?u64 = null;
+
+    while (walk.next() catch return error.BadTree) |token| switch (token) {
+        .begin => |begin| {
+            if (depth == max_depth) return error.BadTree;
+            stack[depth] = .{ .name = begin.name };
+            depth += 1;
+        },
+        .prop => |prop| {
+            if (depth == 0) return error.BadTree;
+            const node = &stack[depth - 1];
+            const text = std.mem.sliceTo(prop.value, 0);
+            if (std.mem.eql(u8, prop.name, "#address-cells")) {
+                node.address_cells = cell(prop.value, 0) orelse return error.BadTree;
+            } else if (std.mem.eql(u8, prop.name, "#size-cells")) {
+                node.size_cells = cell(prop.value, 0) orelse return error.BadTree;
+            } else if (std.mem.eql(u8, prop.name, "compatible")) {
+                node.compatible = prop.value;
+            } else if (std.mem.eql(u8, prop.name, "device_type")) {
+                node.device_type = text;
+            } else if (std.mem.eql(u8, prop.name, "label")) {
+                node.label = text;
+            } else if (std.mem.eql(u8, prop.name, "reg")) {
+                node.reg = prop.value;
+            } else if (std.mem.eql(u8, prop.name, "interrupts")) {
+                node.interrupts = prop.value;
+            } else if (std.mem.eql(u8, prop.name, "interrupts-extended")) {
+                node.extended = prop.value;
+            } else if (std.mem.eql(u8, prop.name, "reg-shift")) {
+                node.reg_shift = cell(prop.value, 0) orelse return error.BadTree;
+            } else if (std.mem.eql(u8, prop.name, "riscv,ndev")) {
+                node.ndev = cell(prop.value, 0) orelse return error.BadTree;
+            }
+        },
+        .end => {
+            if (depth == 0) return error.BadTree;
+            depth -= 1;
+            if (depth == 0) continue;
+            const node = stack[depth];
+            const parent = stack[depth - 1];
+            if (node.reg.len == 0) continue;
+
+            if (depth >= 2 and stack[depth - 2].is("jedec,spi-nor")) {
+                const offset = try number(node.reg, 0, parent.address_cells);
+                if (std.mem.eql(u8, node.label, "river-fsbl")) fsbl = offset;
+                if (std.mem.eql(u8, node.label, "river-firmware")) self.firmware_offset = offset;
+                continue;
+            }
+            // Only the root and a simple bus hold devices at bus addresses.
+            if (depth != 1 and !parent.is("simple-bus")) continue;
+            if (std.mem.eql(u8, node.device_type, "memory")) {
+                self.ram = try window(node, parent);
+                continue;
+            }
+            try self.add(node, parent);
+        },
+    };
+
+    if (self.ram.len == 0) return error.NoMemory;
+    const flash = self.find(.flash) orelse return error.NoFlash;
+    if (self.find(.clint) == null) return error.NoClint;
+    if (self.find(.plic) == null) return error.NoPlic;
+    self.fsbl_offset = fsbl orelse return error.NoFsbl;
+    if (self.fsbl_offset >= flash.window.len) return error.BadWindow;
+    if (self.firmware_offset) |offset| if (offset >= flash.window.len) return error.BadWindow;
+
+    for (self.entries[0..self.count], 0..) |one, index| {
+        if (one.irq > self.plic_sources) return error.BadInterrupt;
+        if (one.window.overlaps(self.ram)) return error.BadWindow;
+        for (self.entries[index + 1 .. self.count]) |other| {
+            if (one.window.overlaps(other.window)) return error.BadWindow;
+        }
+    }
+    return self;
+}
+
+fn add(self: *Board, node: Node, parent: Node) Error!void {
+    const kind: ?Kind = if (node.is("harbor,maskrom"))
+        .maskrom
+    else if (node.is("jedec,spi-nor"))
+        .flash
+    else if (node.is("harbor,sram"))
+        .sram
+    else if (node.is("riscv,clint0"))
+        .clint
+    else if (node.is("sifive,plic-1.0.0"))
+        .plic
+    else if (node.is("ns16550a"))
+        .uart
+    else if (node.is("harbor,sdhci"))
+        .sdhci
+    else
+        null;
+
+    const known = kind orelse return self.skip(node.name);
+    if (self.find(known) != null) return self.skip(node.name);
+
+    var entry: Entry = .{ .kind = known, .window = try window(node, parent) };
+    if (node.interrupts.len > 0) entry.irq = cell(node.interrupts, 0) orelse return error.BadTree;
+    const len = entry.window.len;
+    switch (known) {
+        .clint => if (len != device.Clint.len) return error.BadWindow,
+        .sdhci => if (len != device.Sdio.len) return error.BadWindow,
+        .plic => {
+            if (len != device.Plic.len) return error.BadWindow;
+            if (node.ndev >= device.Plic.max_sources) return error.BadInterrupt;
+            self.plic_sources = node.ndev;
+            // Each context is a phandle and an interrupt number.
+            if (node.extended.len != contexts.len * 8) return error.BadContexts;
+            for (contexts, 0..) |want, index| {
+                if (cell(node.extended, index * 2 + 1) != want) return error.BadContexts;
+            }
+        },
+        .uart => {
+            if (node.reg_shift > 3) return error.BadWindow;
+            entry.shift = @intCast(node.reg_shift);
+            if (len < @as(u64, device.Uart16550.len) << entry.shift) return error.BadWindow;
+        },
+        .maskrom, .flash, .sram => {},
+    }
+    if (self.count == max_entries) return error.TooManyDevices;
+    self.entries[self.count] = entry;
+    self.count += 1;
+}
+
+fn skip(self: *Board, name: []const u8) void {
+    if (self.skipped_count == max_skipped) return;
+    self.skipped[self.skipped_count] = name;
+    self.skipped_count += 1;
+}
+
+pub fn find(self: *const Board, kind: Kind) ?Entry {
+    for (self.entries[0..self.count]) |one| {
+        if (one.kind == kind) return one;
+    }
+    return null;
+}
+
+/// What a test changes in the sample tree.
+pub const Sample = struct {
+    ram: u32 = 32 * 1024 * 1024,
+    fsbl: u32 = 0x30_0000,
+    firmware: u32 = 0x40_0000,
+    flash: bool = true,
+    sdhci: bool = true,
+    swapped_contexts: bool = false,
+    /// Adds a device that has no model.
+    extra: bool = false,
+};
+
+fn open(tree: *dtree.Builder, name: []const u8, compatible: []const u8, base: u32, len: u32) !void {
+    try tree.beginNode(name);
+    try tree.propString("compatible", compatible);
+    try tree.propCells("reg", &.{ base, len });
+}
+
+/// A small tree in the layout of Delta V1, for tests. The caller frees it.
+pub fn sample(gpa: std.mem.Allocator, options: Sample) ![]u8 {
+    var tree = dtree.Builder.init(gpa);
+    defer tree.deinit();
+
+    try tree.beginNode("");
+    try tree.propU32("#address-cells", 1);
+    try tree.propU32("#size-cells", 1);
+
+    try tree.beginNode("memory@80000000");
+    try tree.propString("device_type", "memory");
+    try tree.propCells("reg", &.{ 0x8000_0000, options.ram });
+    try tree.endNode();
+
+    try tree.beginNode("soc");
+    try tree.propString("compatible", "simple-bus");
+    try tree.propU32("#address-cells", 1);
+    try tree.propU32("#size-cells", 1);
+
+    try open(&tree, "maskrom@10000", "harbor,maskrom", 0x1_0000, 0x800);
+    try tree.endNode();
+    try open(&tree, "sram@8000000", "harbor,sram", 0x800_0000, 0x1_0000);
+    try tree.endNode();
+    try open(&tree, "clint0@2000000", "riscv,clint0", 0x200_0000, 0x1_0000);
+    try tree.endNode();
+    try open(&tree, "plic@4000000", "sifive,plic-1.0.0", 0x400_0000, 0x400_0000);
+    try tree.propU32("riscv,ndev", 5);
+    const first: u32 = if (options.swapped_contexts) 0x9 else 0xb;
+    const second: u32 = if (options.swapped_contexts) 0xb else 0x9;
+    try tree.propCells("interrupts-extended", &.{ 1, first, 1, second });
+    try tree.endNode();
+    try open(&tree, "ns16550a@10000000", "ns16550a", 0x1000_0000, 0x1000);
+    try tree.propU32("interrupts", 1);
+    try tree.propU32("reg-shift", 2);
+    try tree.endNode();
+    if (options.sdhci) {
+        try open(&tree, "sdhci@10001000", "harbor,sdhci", 0x1000_1000, 0x1000);
+        try tree.propU32("interrupts", 2);
+        try tree.endNode();
+    }
+    if (options.extra) {
+        try open(&tree, "watchdog@10004000", "harbor,watchdog", 0x1000_4000, 0x1000);
+        try tree.endNode();
+    }
+    if (options.flash) {
+        try open(&tree, "spi-nor@20000000", "jedec,spi-nor", 0x2000_0000, 16 * 1024 * 1024);
+        try tree.beginNode("partitions");
+        try tree.propU32("#address-cells", 1);
+        try tree.propU32("#size-cells", 1);
+        for ([_]struct { []const u8, []const u8, u32 }{
+            .{ "partition@1", "river-fsbl", options.fsbl },
+            .{ "partition@2", "river-firmware", options.firmware },
+        }) |partition| {
+            try tree.beginNode(partition[0]);
+            try tree.propString("label", partition[1]);
+            try tree.propCells("reg", &.{ partition[2], 0x10_0000 });
+            try tree.endNode();
+        }
+        try tree.endNode();
+        try tree.endNode();
+    }
+
+    try tree.endNode();
+    try tree.endNode();
+    return tree.finish();
+}
+
+fn parsed(options: Sample) !Board {
+    const blob = try sample(testing.allocator(), options);
+    defer testing.allocator().free(blob);
+    var board = try parse(blob);
+    // The names point into the blob, which is gone when this returns.
+    board.skipped_count = 0;
+    return board;
+}
+
+test "a tree gives the memory, the devices and the flash partitions" {
+    const board = try parsed(.{});
+    try testing.expectEqual(@as(u64, 0x8000_0000), board.ram.base);
+    try testing.expectEqual(@as(u64, 32 * 1024 * 1024), board.ram.len);
+    try testing.expectEqual(@as(u64, 0x2000_0000), board.find(.flash).?.window.base);
+    try testing.expectEqual(@as(u32, 1), board.find(.uart).?.irq);
+    try testing.expectEqual(@as(u2, 2), board.find(.uart).?.shift);
+    try testing.expectEqual(@as(u32, 2), board.find(.sdhci).?.irq);
+    try testing.expectEqual(@as(u32, 5), board.plic_sources);
+    try testing.expectEqual(@as(u64, 0x30_0000), board.fsbl_offset);
+    try testing.expectEqual(@as(?u64, 0x40_0000), board.firmware_offset);
+}
+
+test "a device with no model is named" {
+    const blob = try sample(testing.allocator(), .{ .extra = true });
+    defer testing.allocator().free(blob);
+    const board = try parse(blob);
+    try testing.expectEqual(@as(usize, 1), board.skipped_count);
+    try testing.expectEqualSlices(u8, "watchdog@10004000", board.skipped[0]);
+}
+
+test "a tree that cannot be a river board is refused" {
+    try testing.expectError(error.NoFlash, parsed(.{ .flash = false }));
+    try testing.expectError(error.BadContexts, parsed(.{ .swapped_contexts = true }));
+    try testing.expectError(error.BadTree, parse("junk"));
+    try testing.expectError(error.BadWindow, parsed(.{ .ram = 0 }));
+    try std.testing.expect((try parsed(.{ .sdhci = false })).find(.sdhci) == null);
+}

@@ -76,6 +76,7 @@ pub fn build(b: *std.Build) void {
     // The architecture Mirage emulates rather than runs on. It is built on every host, because a
     // guest of this shape is a guest on any of them.
     const riscv64 = add.lib("mirage-riscv64", &.{
+        .{ .name = "dtree", .module = dtree },
         .{ .name = "mirage-device", .module = device },
     });
     // One architecture, chosen by the target, exposed under the one name the backend and
