@@ -396,6 +396,8 @@ pub const Watcher = struct {
 };
 
 const file_limit: std.Io.Limit = .limited(1 << 30);
+/// A card image holds a whole operating system.
+const card_limit: std.Io.Limit = .limited(1 << 33);
 
 /// `mirage run --machine river`. Whatever the guest prints goes to `out` and what this program has
 /// to say goes to `say`.
@@ -422,7 +424,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, say: *std.Io
         };
     }
     if (options.disk orelse reader.get("image")) |path| {
-        loaded[3] = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, file_limit) catch |err| {
+        loaded[3] = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, card_limit) catch |err| {
             try say.print("cannot read {s}: {t}\n", .{ path, err });
             return;
         };
