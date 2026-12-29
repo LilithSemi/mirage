@@ -13,6 +13,7 @@ const std = @import("std");
 const testing = @import("mirage-testing");
 const Bus = @import("../Bus.zig");
 const Mmio = @import("Mmio.zig");
+const Transport = @import("Transport.zig");
 const Queue = @import("Queue.zig");
 const mirage_device = @import("../../mirage-device.zig");
 const Service = mirage_device.Service;
@@ -45,7 +46,7 @@ pub const buffer_size = 132 * 1024;
 /// said separately: a device that cannot be made is a caller's problem and not a guest's.
 pub const Error = Queue.Error;
 
-mmio: Mmio,
+transport: Transport,
 queues: [queue_count]Queue,
 /// The name the guest mounts, and how many request queues there are.
 config: [tag_size + 4]u8,
@@ -80,7 +81,7 @@ pub fn init(self: *Fs, tag: []const u8, answering: Answering, asked: []u8, answe
     // Setting them one by one leaves a new one holding whatever was in that memory, which reads as a
     // device that has already done work it has not done.
     self.* = .{
-        .mmio = undefined,
+        .transport = undefined,
         .queues = undefined,
         .config = undefined,
         .answering = answering,
@@ -94,7 +95,7 @@ pub fn init(self: *Fs, tag: []const u8, answering: Answering, asked: []u8, answe
     std.mem.writeInt(u32, self.config[tag_size..][0..4], 1, .little);
 
     self.queues = @splat(.{ .size = 0, .descriptor = 0, .available = 0, .used = 0 });
-    self.mmio = .{
+    self.transport = .{
         .device_id = device_id,
         .device_features = feature_version_1,
         .config = &self.config,
@@ -103,7 +104,7 @@ pub fn init(self: *Fs, tag: []const u8, answering: Answering, asked: []u8, answe
 }
 
 pub fn device(self: *Fs, at: u64) Bus.Device {
-    return self.mmio.device(at);
+    return Mmio.device(&self.transport, at);
 }
 
 pub fn service(self: *Fs, intid: u32) Service {
@@ -118,12 +119,12 @@ fn askPoll(ctx: *anyopaque, memory: *GuestMemory) Service.Error!bool {
     // no completions back, and every task waiting on one parks. The count says whether that ever
     // really happens, because a guess about a race is not worth a number.
     for ([2]usize{ queue_hiprio, queue_request }) |which| {
-        const rung = self.mmio.rang(which);
+        const rung = self.transport.rang(which);
         const left = self.queues[which].waiting(memory);
         if (left and !rung) self.drained_unrung += 1;
         if (rung or left) _ = try self.serve(memory, which);
     }
-    return self.mmio.interrupt_status != 0;
+    return self.transport.interrupt_status != 0;
 }
 
 /// Serve everything the driver has published on one queue. Returns how many messages were answered.
@@ -134,7 +135,7 @@ pub fn serve(self: *Fs, memory: *GuestMemory, which: usize) Error!u32 {
     // Cleared before the drain, not after, which is the order `Vsock` already uses. A doorbell rung
     // while this loop runs belongs to the next pass, and erasing it afterwards would throw away the
     // one notice that work had arrived.
-    self.mmio.served(which);
+    self.transport.served(which);
 
     var served: u32 = 0;
     var serviced: usize = 0;
@@ -203,7 +204,7 @@ pub fn serve(self: *Fs, memory: *GuestMemory, which: usize) Error!u32 {
         served += 1;
     }
 
-    if (served > 0) self.mmio.raise();
+    if (served > 0) self.transport.raise(@intCast(which));
     return served;
 }
 
@@ -483,7 +484,7 @@ test "work in the ring is served even when no doorbell was left set for it" {
     // No doorbell. Whether one can really be lost is a question about the loop above this, and this
     // is the answer to a different one: a ring with work in it is drained whatever the flag says, so
     // a doorbell that did go missing costs a turn rather than the whole mount.
-    try testing.expectEqual(false, offered.mmio.rang(queue_request));
+    try testing.expectEqual(false, offered.transport.rang(queue_request));
 
     var memory = h.memory();
     try testing.expectEqual(true, try offered.service(0).poll(&offered, &memory));

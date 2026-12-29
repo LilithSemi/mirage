@@ -10,6 +10,7 @@ const std = @import("std");
 const testing = @import("mirage-testing");
 const Bus = @import("../Bus.zig");
 const Mmio = @import("Mmio.zig");
+const Transport = @import("Transport.zig");
 const Queue = @import("Queue.zig");
 const Service = @import("../../mirage-device.zig").Service;
 const GuestMemory = @import("mirage-memory").GuestMemory;
@@ -40,7 +41,7 @@ const header_size = 16;
 
 pub const Error = Queue.Error;
 
-mmio: Mmio,
+transport: Transport,
 /// One queue, for requests. The transport points into this, so a `Block` that is
 /// copied by value leaves that pointer aimed at the old copy.
 queues: [1]Queue,
@@ -55,7 +56,7 @@ pub fn init(self: *Block, storage: []u8) void {
     self.storage = storage;
     std.mem.writeInt(u64, &self.config, storage.len / sector_size, .little);
     self.queues = .{.{ .size = 0, .descriptor = 0, .available = 0, .used = 0 }};
-    self.mmio = .{
+    self.transport = .{
         .device_id = device_id,
         .device_features = feature_version_1,
         .config = &self.config,
@@ -64,7 +65,7 @@ pub fn init(self: *Block, storage: []u8) void {
 }
 
 pub fn device(self: *Block, at: u64) Bus.Device {
-    return self.mmio.device(at);
+    return Mmio.device(&self.transport, at);
 }
 
 /// Hand this to a run loop so it can serve the queue without knowing what kind of
@@ -75,8 +76,8 @@ pub fn service(self: *Block, intid: u32) Service {
 
 fn askPoll(ctx: *anyopaque, memory: *GuestMemory) Service.Error!bool {
     const self: *Block = @ptrCast(@alignCast(ctx));
-    if (self.mmio.rang(request_queue)) _ = try self.serve(memory);
-    return self.mmio.interrupt_status != 0;
+    if (self.transport.rang(request_queue)) _ = try self.serve(memory);
+    return self.transport.interrupt_status != 0;
 }
 
 fn sectors(self: *const Block) u64 {
@@ -130,8 +131,8 @@ pub fn serve(self: *Block, memory: *GuestMemory) Error!u32 {
         served += 1;
     }
 
-    if (served > 0) self.mmio.raise();
-    self.mmio.served(request_queue);
+    if (served > 0) self.transport.raise(request_queue);
+    self.transport.served(request_queue);
     return served;
 }
 

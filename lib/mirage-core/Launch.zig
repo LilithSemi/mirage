@@ -514,7 +514,7 @@ test "a service moves the interrupt line to match what the device has outstandin
     try std.testing.expect(!gic.signalled(0));
 
     // Now the device has something outstanding.
-    block.mmio.raise();
+    block.transport.raise(0);
     try poll(&services, &memory, gic.controller());
     try std.testing.expect(gic.signalled(0));
 }

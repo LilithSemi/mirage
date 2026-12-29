@@ -12,16 +12,13 @@ const std = @import("std");
 const testing = @import("mirage-testing");
 const Bus = @import("../Bus.zig");
 const Queue = @import("Queue.zig");
+const Transport = @import("Transport.zig");
 const GuestMemory = @import("mirage-memory").GuestMemory;
-
-const Mmio = @This();
 
 /// "virt" read as a little endian word.
 pub const magic = 0x7472_6976;
 /// Version 2 is the one without the legacy layout.
 pub const version = 2;
-/// The largest ring this device will accept. A driver asks for no more than this.
-pub const queue_size_max = 256;
 
 pub const len = 0x200;
 
@@ -59,72 +56,13 @@ const reg = struct {
     const config = 0x100;
 };
 
-/// Why the interrupt was raised. A driver reads this to know whether to look at a queue or
-/// at the configuration space.
-const interrupt_used_buffer = 1;
-const interrupt_config_changed = 2;
-
-device_id: u32,
-device_features: u64,
-config: []u8,
-/// Where in the configuration space the guest may start writing. A device whose
-/// configuration is all its own leaves this null. The balloon does not: the guest reports
-/// there how many pages it really gave back, and that field is its to write.
-config_writable_from: ?usize = null,
-
-/// The queues this device has. A device with one is given a slice of one, and the
-/// selector the driver writes chooses among them.
-queues: []Queue,
-/// Which queue the queue registers name. The driver chooses it, so every use of it
-/// is bounds checked rather than trusted.
-queue_sel: u32 = 0,
-status: u32 = 0,
-interrupt_status: u32 = 0,
-device_features_sel: u32 = 0,
-driver_features_sel: u32 = 0,
-driver_features: u64 = 0,
-/// Which queues the driver rang, one bit each, because it can ring more than one
-/// before the device looks. The device above clears a bit when it serves that queue.
-notified: u32 = 0,
-
-pub fn device(self: *Mmio, at: u64) Bus.Device {
+pub fn device(transport: *Transport, at: u64) Bus.Device {
     return .{
         .base = at,
         .len = len,
-        .ctx = self,
-        .vtable = &.{ .read = Mmio.read, .write = Mmio.write },
+        .ctx = transport,
+        .vtable = &.{ .read = read, .write = write },
     };
-}
-
-/// Say a queue was used. The guest sees this in the interrupt status register and
-/// the caller still has to deliver the interrupt itself.
-pub fn raise(self: *Mmio) void {
-    self.interrupt_status |= interrupt_used_buffer;
-}
-
-/// Say the configuration space changed. A guest that is never told this never looks, so a
-/// device whose configuration the VMM moves has to say so.
-pub fn raiseConfig(self: *Mmio) void {
-    self.interrupt_status |= interrupt_config_changed;
-}
-
-/// The queue the selector names, or nothing when the driver named one that does not
-/// exist. A driver is allowed to be wrong, so this is never an assertion.
-fn selected(self: *Mmio) ?*Queue {
-    if (self.queue_sel >= self.queues.len) return null;
-    return &self.queues[self.queue_sel];
-}
-
-/// Whether the driver rang this queue since the device last served it.
-pub fn rang(self: *const Mmio, index: usize) bool {
-    if (index >= 32) return false;
-    return self.notified & (@as(u32, 1) << @intCast(index)) != 0;
-}
-
-/// Say this queue has been served. What the driver rings next is a new doorbell.
-pub fn served(self: *Mmio, index: usize) void {
-    if (index >= 32) return;
-    self.notified &= ~(@as(u32, 1) << @intCast(index));
 }
 
 fn half(value: u64, selector: u32) u32 {
@@ -148,21 +86,9 @@ fn setHigh(value: u64, high: u32) u64 {
 }
 
 fn read(ctx: *anyopaque, offset: u64, size: Bus.Size) u64 {
-    const self: *Mmio = @ptrCast(@alignCast(ctx));
+    const self: *Transport = @ptrCast(@alignCast(ctx));
 
-    // The configuration space holds fields of several widths, so this is the one part
-    // of the register file where how wide the access is matters. A driver reading a
-    // 64 bit field in one go must not get only half of it.
-    if (offset >= reg.config) {
-        const at = offset - reg.config;
-        const width = @backingInt(size);
-        if (at + width > self.config.len) return 0;
-        var value: u64 = 0;
-        for (0..width) |index| {
-            value |= @as(u64, self.config[@intCast(at + index)]) << @intCast(index * 8);
-        }
-        return value;
-    }
+    if (offset >= reg.config) return self.readConfig(offset - reg.config, size);
 
     // Every register below is a word wide, so the size says nothing more.
 
@@ -179,7 +105,7 @@ fn read(ctx: *anyopaque, offset: u64, size: Bus.Size) u64 {
         reg.device_features => half(self.device_features, self.device_features_sel),
         // Zero says there is no such queue, which is how a driver learns how many
         // this device has.
-        reg.queue_num_max => if (self.queue_sel < self.queues.len) queue_size_max else 0,
+        reg.queue_num_max => if (self.queue_sel < self.queues.len) Transport.queue_size_max else 0,
         reg.queue_ready => @intFromBool(if (self.selected()) |queue| queue.ready else false),
         reg.interrupt_status => self.interrupt_status,
         reg.status => self.status,
@@ -189,23 +115,10 @@ fn read(ctx: *anyopaque, offset: u64, size: Bus.Size) u64 {
 }
 
 fn write(ctx: *anyopaque, offset: u64, size: Bus.Size, value: u64) void {
-    const self: *Mmio = @ptrCast(@alignCast(ctx));
+    const self: *Transport = @ptrCast(@alignCast(ctx));
     const word: u32 = @truncate(value);
 
-    // The guest may write the part of the configuration space the device says is its own,
-    // and nothing else. A device whose whole configuration is writable lets a guest tell it
-    // things it decided itself.
-    if (offset >= reg.config) {
-        const from = self.config_writable_from orelse return;
-        const at = offset - reg.config;
-        if (at < from) return;
-        const width = @backingInt(size);
-        if (at + width > self.config.len) return;
-        for (0..width) |index| {
-            self.config[@intCast(at + index)] = @truncate(value >> @intCast(index * 8));
-        }
-        return;
-    }
+    if (offset >= reg.config) return self.writeConfig(offset - reg.config, size, value);
 
     switch (offset) {
         reg.device_features_sel => self.device_features_sel = word,
@@ -217,7 +130,7 @@ fn write(ctx: *anyopaque, offset: u64, size: Bus.Size, value: u64) void {
             // The driver chooses this. A ring larger than the device supports is
             // left unset, so the queue stays unusable rather than walking memory
             // that was never described.
-            if (word == 0 or word > queue_size_max) return;
+            if (word == 0 or word > Transport.queue_size_max) return;
             queue.size = @intCast(word);
         },
         reg.queue_desc_low => if (self.selected()) |queue| {
@@ -241,13 +154,10 @@ fn write(ctx: *anyopaque, offset: u64, size: Bus.Size, value: u64) void {
         reg.queue_ready => if (self.selected()) |queue| {
             queue.ready = word != 0;
         },
-        // The value is which queue was rung, not the selector. A driver may ring one
-        // it never selected, and a number this device has no queue for is ignored.
-        reg.queue_notify => if (word < self.queues.len and word < 32) {
-            self.notified |= @as(u32, 1) << @intCast(word);
-        },
+        // The value is which queue was rung, not the selector.
+        reg.queue_notify => self.ring(word),
         reg.interrupt_ack => self.interrupt_status &= ~word,
-        reg.status => self.status = word,
+        reg.status => self.setStatus(word),
         else => {},
     }
 }
@@ -256,7 +166,7 @@ const base = 0x0a00_0000;
 
 const blank: Queue = .{ .size = 0, .descriptor = 0, .available = 0, .used = 0 };
 
-fn fixture(config: []u8, queues: []Queue) Mmio {
+fn fixture(config: []u8, queues: []Queue) Transport {
     return .{
         .device_id = 2,
         .device_features = 1 << 32,
@@ -269,7 +179,7 @@ test "the register file identifies a modern virtio mmio device" {
     var capacity: [8]u8 = @splat(0);
     var queues = [_]Queue{ blank, blank };
     var mmio = fixture(&capacity, &queues);
-    var devices = [_]Bus.Device{mmio.device(base)};
+    var devices = [_]Bus.Device{device(&mmio, base)};
     var bus: Bus = .{ .devices = &devices };
 
     try testing.expectEqual(@as(u64, 0x7472_6976), bus.read(base + 0x000, .word));
@@ -281,7 +191,7 @@ test "the device offers its features in two halves" {
     var capacity: [8]u8 = @splat(0);
     var queues = [_]Queue{ blank, blank };
     var mmio = fixture(&capacity, &queues);
-    var devices = [_]Bus.Device{mmio.device(base)};
+    var devices = [_]Bus.Device{device(&mmio, base)};
     var bus: Bus = .{ .devices = &devices };
 
     // Selector zero gives the low 32 bits, selector one the high 32.
@@ -295,7 +205,7 @@ test "what the driver accepts is what the device records" {
     var capacity: [8]u8 = @splat(0);
     var queues = [_]Queue{ blank, blank };
     var mmio = fixture(&capacity, &queues);
-    var devices = [_]Bus.Device{mmio.device(base)};
+    var devices = [_]Bus.Device{device(&mmio, base)};
     var bus: Bus = .{ .devices = &devices };
 
     bus.write(base + 0x024, .word, 1);
@@ -308,7 +218,7 @@ test "the queue address the driver writes is the address the queue uses" {
     var capacity: [8]u8 = @splat(0);
     var queues = [_]Queue{ blank, blank };
     var mmio = fixture(&capacity, &queues);
-    var devices = [_]Bus.Device{mmio.device(base)};
+    var devices = [_]Bus.Device{device(&mmio, base)};
     var bus: Bus = .{ .devices = &devices };
 
     bus.write(base + 0x038, .word, 8);
@@ -331,12 +241,12 @@ test "a queue larger than the device supports is refused" {
     var capacity: [8]u8 = @splat(0);
     var queues = [_]Queue{ blank, blank };
     var mmio = fixture(&capacity, &queues);
-    var devices = [_]Bus.Device{mmio.device(base)};
+    var devices = [_]Bus.Device{device(&mmio, base)};
     var bus: Bus = .{ .devices = &devices };
 
     // The driver chooses this. A device that accepts it walks a ring that is not
     // there.
-    bus.write(base + 0x038, .word, Mmio.queue_size_max * 2);
+    bus.write(base + 0x038, .word, Transport.queue_size_max * 2);
     try testing.expectEqual(@as(u16, 0), queues[0].size);
 }
 
@@ -344,7 +254,7 @@ test "notifying the queue is remembered until the device services it" {
     var capacity: [8]u8 = @splat(0);
     var queues = [_]Queue{ blank, blank };
     var mmio = fixture(&capacity, &queues);
-    var devices = [_]Bus.Device{mmio.device(base)};
+    var devices = [_]Bus.Device{device(&mmio, base)};
     var bus: Bus = .{ .devices = &devices };
 
     try std.testing.expect(!mmio.rang(0));
@@ -360,10 +270,10 @@ test "an interrupt the driver acknowledges is cleared" {
     var capacity: [8]u8 = @splat(0);
     var queues = [_]Queue{ blank, blank };
     var mmio = fixture(&capacity, &queues);
-    var devices = [_]Bus.Device{mmio.device(base)};
+    var devices = [_]Bus.Device{device(&mmio, base)};
     var bus: Bus = .{ .devices = &devices };
 
-    mmio.raise();
+    mmio.raise(0);
     try testing.expectEqual(@as(u64, 1), bus.read(base + 0x060, .word));
 
     bus.write(base + 0x064, .word, 1);
@@ -374,7 +284,7 @@ test "config space is read through the window above the registers" {
     var capacity: [8]u8 = .{ 0x40, 0, 0, 0, 0, 0, 0, 0 };
     var queues = [_]Queue{ blank, blank };
     var mmio = fixture(&capacity, &queues);
-    var devices = [_]Bus.Device{mmio.device(base)};
+    var devices = [_]Bus.Device{device(&mmio, base)};
     var bus: Bus = .{ .devices = &devices };
 
     try testing.expectEqual(@as(u64, 0x40), bus.read(base + 0x100, .word));
@@ -384,7 +294,7 @@ test "the selector chooses which queue the registers name" {
     var capacity: [8]u8 = @splat(0);
     var queues = [_]Queue{ blank, blank, blank };
     var mmio = fixture(&capacity, &queues);
-    var devices = [_]Bus.Device{mmio.device(base)};
+    var devices = [_]Bus.Device{device(&mmio, base)};
     var bus: Bus = .{ .devices = &devices };
 
     // A device with three queues is placed one queue at a time, and each one has its
@@ -408,7 +318,7 @@ test "a driver that selects a queue the device does not have changes nothing" {
     var capacity: [8]u8 = @splat(0);
     var queues = [_]Queue{ blank, blank };
     var mmio = fixture(&capacity, &queues);
-    var devices = [_]Bus.Device{mmio.device(base)};
+    var devices = [_]Bus.Device{device(&mmio, base)};
     var bus: Bus = .{ .devices = &devices };
 
     // The selector comes from the guest. A device that indexes with it reads and
@@ -431,7 +341,7 @@ test "each queue has its own doorbell" {
     var capacity: [8]u8 = @splat(0);
     var queues = [_]Queue{ blank, blank, blank };
     var mmio = fixture(&capacity, &queues);
-    var devices = [_]Bus.Device{mmio.device(base)};
+    var devices = [_]Bus.Device{device(&mmio, base)};
     var bus: Bus = .{ .devices = &devices };
 
     // A driver can ring two queues before the device looks at either, so one bell
@@ -457,7 +367,7 @@ test "a configuration field is read at the width the driver asked for" {
     var field = [_]u8{ 0x03, 0, 0, 0, 0, 0, 0, 0 };
     var queues = [_]Queue{blank};
     var mmio = fixture(&field, &queues);
-    var devices = [_]Bus.Device{mmio.device(base)};
+    var devices = [_]Bus.Device{device(&mmio, base)};
     var bus: Bus = .{ .devices = &devices };
 
     std.mem.writeInt(u64, &field, 0x0000_0002_0000_0003, .little);
@@ -476,9 +386,9 @@ test "a configuration field is read at the width the driver asked for" {
 test "a device with no shared memory region says so rather than offering an empty one" {
     var config: [8]u8 = @splat(0);
     var queues: [1]Queue = @splat(.{ .size = 0, .descriptor = 0, .available = 0, .used = 0 });
-    var mmio: Mmio = .{ .device_id = 26, .device_features = 0, .config = &config, .queues = &queues };
+    var mmio: Transport = .{ .device_id = 26, .device_features = 0, .config = &config, .queues = &queues };
 
-    var devices = [_]Bus.Device{mmio.device(0x0a00_0000)};
+    var devices = [_]Bus.Device{device(&mmio, 0x0a00_0000)};
     var bus: Bus = .{ .devices = &devices };
 
     // The driver picks a region and asks how long it is. All ones means there is no such region, and
@@ -492,7 +402,7 @@ test "a queue made ready with no size is refused and does not panic" {
     var capacity: [8]u8 = @splat(0);
     var queues = [_]Queue{ blank, blank };
     var mmio = fixture(&capacity, &queues);
-    var devices = [_]Bus.Device{mmio.device(base)};
+    var devices = [_]Bus.Device{device(&mmio, base)};
     var bus: Bus = .{ .devices = &devices };
 
     var bytes: [4096]u8 = @splat(0);

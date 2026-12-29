@@ -22,6 +22,7 @@ const std = @import("std");
 const testing = @import("mirage-testing");
 const Bus = @import("../Bus.zig");
 const Mmio = @import("Mmio.zig");
+const Transport = @import("Transport.zig");
 const Queue = @import("Queue.zig");
 const Service = @import("../../mirage-device.zig").Service;
 const GuestMemory = @import("mirage-memory").GuestMemory;
@@ -191,7 +192,7 @@ const Connection = struct {
     }
 };
 
-mmio: Mmio,
+transport: Transport,
 queues: [queue_count]Queue,
 /// The guest's own address, as the configuration space holds it.
 config: [8]u8,
@@ -218,7 +219,7 @@ pub fn init(self: *Vsock, guest_cid: u64, listening: []const u32) void {
 
     std.mem.writeInt(u64, &self.config, guest_cid, .little);
     self.queues = @splat(.{ .size = 0, .descriptor = 0, .available = 0, .used = 0 });
-    self.mmio = .{
+    self.transport = .{
         .device_id = device_id,
         .device_features = feature_version_1,
         .config = &self.config,
@@ -227,7 +228,7 @@ pub fn init(self: *Vsock, guest_cid: u64, listening: []const u32) void {
 }
 
 pub fn device(self: *Vsock, at: u64) Bus.Device {
-    return self.mmio.device(at);
+    return Mmio.device(&self.transport, at);
 }
 
 /// Hand this to a run loop so it can carry the channel without knowing what kind of
@@ -239,7 +240,7 @@ pub fn service(self: *Vsock, intid: u32) Service {
 fn askPoll(ctx: *anyopaque, memory: *GuestMemory) Service.Error!bool {
     const self: *Vsock = @ptrCast(@alignCast(ctx));
     _ = try self.serve(memory);
-    return self.mmio.interrupt_status != 0;
+    return self.transport.interrupt_status != 0;
 }
 
 /// Read what the guest sent and send what is waiting for it. Returns how many packets
@@ -249,12 +250,15 @@ fn askPoll(ctx: *anyopaque, memory: *GuestMemory) Service.Error!bool {
 /// in an outbox at any time and nothing rings a bell for that.
 pub fn serve(self: *Vsock, memory: *GuestMemory) Error!u32 {
     var moved: u32 = 0;
-    if (self.mmio.rang(queue_tx)) {
-        self.mmio.served(queue_tx);
-        moved += try self.drain(memory);
+    if (self.transport.rang(queue_tx)) {
+        self.transport.served(queue_tx);
+        const sent = try self.drain(memory);
+        if (sent > 0) self.transport.raise(queue_tx);
+        moved += sent;
     }
-    moved += try self.fill(memory);
-    if (moved > 0) self.mmio.raise();
+    const taken = try self.fill(memory);
+    if (taken > 0) self.transport.raise(queue_rx);
+    moved += taken;
     return moved;
 }
 
@@ -710,7 +714,7 @@ const Fixture = struct {
         self.descriptor(tx_descriptor, tx_buffer, @intCast(header_size + payload.len), false);
         self.publish(tx_available, self.tx_published + 1);
         self.tx_published += 1;
-        self.vsock.mmio.notified |= 1 << queue_tx;
+        self.vsock.transport.notified |= 1 << queue_tx;
     }
 
     /// Offer one empty buffer on the receive ring for the device to fill.

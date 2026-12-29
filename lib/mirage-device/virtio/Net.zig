@@ -17,6 +17,7 @@ const std = @import("std");
 const testing = @import("mirage-testing");
 const Bus = @import("../Bus.zig");
 const Mmio = @import("Mmio.zig");
+const Transport = @import("Transport.zig");
 const Queue = @import("Queue.zig");
 const Service = @import("../../mirage-device.zig").Service;
 const GuestMemory = @import("mirage-memory").GuestMemory;
@@ -62,7 +63,7 @@ pub const header_merged = 12;
 
 pub const Error = Queue.Error;
 
-mmio: Mmio,
+transport: Transport,
 queues: [queue_count]Queue,
 /// The address, then the link status, then how many queue pairs, then the largest frame.
 /// This is `struct virtio_net_config` as far as this device fills it in.
@@ -90,7 +91,7 @@ pub fn init(self: *Net, mac: [6]u8) void {
     std.mem.writeInt(u16, self.config[10..12], mtu, .little);
 
     self.queues = @splat(.{ .size = 0, .descriptor = 0, .available = 0, .used = 0 });
-    self.mmio = .{
+    self.transport = .{
         .device_id = device_id,
         .device_features = feature_version_1 | feature_mac | feature_status |
             feature_merge_rxbuf | feature_mtu,
@@ -100,7 +101,7 @@ pub fn init(self: *Net, mac: [6]u8) void {
 }
 
 pub fn device(self: *Net, at: u64) Bus.Device {
-    return self.mmio.device(at);
+    return Mmio.device(&self.transport, at);
 }
 
 /// The address the guest was given, which is the one it will send to.
@@ -111,7 +112,7 @@ pub fn address(self: *const Net) [6]u8 {
 /// How many bytes sit in front of every frame. The driver decides this by what it accepts,
 /// so it is read from what was negotiated rather than fixed.
 pub fn headerSize(self: *const Net) usize {
-    return if (self.mmio.driver_features & feature_merge_rxbuf != 0)
+    return if (self.transport.driver_features & feature_merge_rxbuf != 0)
         header_merged
     else
         header_plain;
@@ -163,7 +164,7 @@ pub fn receive(self: *Net, memory: *GuestMemory, into: []u8) Error!?usize {
         }
 
         try tx.complete(memory, head, 0);
-        self.mmio.raise();
+        self.transport.raise(queue_tx);
 
         if (overran or skipped < header) {
             self.dropped += 1;
@@ -234,7 +235,7 @@ pub fn send(self: *Net, memory: *GuestMemory, frame: []const u8) Error!bool {
     }
 
     try rx.complete(memory, head, @intCast(wanted));
-    self.mmio.raise();
+    self.transport.raise(queue_rx);
     return wanted > 0;
 }
 
@@ -249,8 +250,8 @@ fn askPoll(ctx: *anyopaque, memory: *GuestMemory) Service.Error!bool {
     _ = memory;
     // The doorbell is cleared here because whatever is above this reads the queue on every
     // pass anyway. Leaving it set would say there is work long after it was done.
-    self.mmio.served(queue_tx);
-    return self.mmio.interrupt_status != 0;
+    self.transport.served(queue_tx);
+    return self.transport.interrupt_status != 0;
 }
 
 const test_base = 0x4000_0000;
@@ -284,7 +285,7 @@ const Fixture = struct {
         self.net.init(test_mac);
         // What the driver accepted is what decides the header size, so a test that wants one
         // or the other says so here.
-        if (merged) self.net.mmio.driver_features = feature_merge_rxbuf;
+        if (merged) self.net.transport.driver_features = feature_merge_rxbuf;
 
         for (0..queue_count) |which| {
             self.net.queues[which] = .{

@@ -30,6 +30,7 @@ const std = @import("std");
 const testing = @import("mirage-testing");
 const Bus = @import("../Bus.zig");
 const Mmio = @import("Mmio.zig");
+const Transport = @import("Transport.zig");
 const Queue = @import("Queue.zig");
 const Service = @import("../../mirage-device.zig").Service;
 const GuestMemory = @import("mirage-memory").GuestMemory;
@@ -89,7 +90,7 @@ pub const Range = struct {
     }
 };
 
-mmio: Mmio,
+transport: Transport,
 queues: [queue_count]Queue,
 /// The target then what the guest reports, as the configuration space holds them. The
 /// first is this side's to write and the second is the guest's.
@@ -119,7 +120,7 @@ pub fn init(self: *Balloon, ram_base: u64, ram_size: u64) void {
 
     @memset(&self.config, 0);
     self.queues = @splat(.{ .size = 0, .descriptor = 0, .available = 0, .used = 0 });
-    self.mmio = .{
+    self.transport = .{
         .device_id = device_id,
         .device_features = feature_version_1 | feature_must_tell_host | feature_deflate_on_oom,
         .config = &self.config,
@@ -130,7 +131,7 @@ pub fn init(self: *Balloon, ram_base: u64, ram_size: u64) void {
 }
 
 pub fn device(self: *Balloon, at: u64) Bus.Device {
-    return self.mmio.device(at);
+    return Mmio.device(&self.transport, at);
 }
 
 /// Hand this to a run loop so it can serve the queues without knowing what kind of device
@@ -142,7 +143,7 @@ pub fn service(self: *Balloon, intid: u32) Service {
 fn askPoll(ctx: *anyopaque, memory: *GuestMemory) Service.Error!bool {
     const self: *Balloon = @ptrCast(@alignCast(ctx));
     _ = try self.serve(memory);
-    return self.mmio.interrupt_status != 0;
+    return self.transport.interrupt_status != 0;
 }
 
 /// How many pages the balloon is asked to hold.
@@ -163,7 +164,7 @@ pub fn reported(self: *const Balloon) u32 {
 /// a request: a guest may take its time, and a guest under pressure may refuse.
 pub fn setTarget(self: *Balloon, pages: u32) void {
     std.mem.writeInt(u32, self.config[0..4], pages, .little);
-    self.mmio.raiseConfig();
+    self.transport.raiseConfig();
 }
 
 /// How many bytes of the guest's memory the balloon is asked to hold.
@@ -188,21 +189,24 @@ pub fn take(self: *Balloon, into: []Range) usize {
 /// Whether the guest agreed to ask before reusing a page it gave up. A caller that throws
 /// away what it holds without this corrupts guest memory.
 pub fn mayRelease(self: *const Balloon) bool {
-    return self.mmio.driver_features & feature_must_tell_host != 0;
+    return self.transport.driver_features & feature_must_tell_host != 0;
 }
 
 /// Read both queues. Returns how many chains were served.
 pub fn serve(self: *Balloon, memory: *GuestMemory) Error!u32 {
     var served: u32 = 0;
-    if (self.mmio.rang(queue_inflate)) {
-        self.mmio.served(queue_inflate);
-        served += try self.drain(memory, queue_inflate);
+    if (self.transport.rang(queue_inflate)) {
+        self.transport.served(queue_inflate);
+        const taken = try self.drain(memory, queue_inflate);
+        if (taken > 0) self.transport.raise(queue_inflate);
+        served += taken;
     }
-    if (self.mmio.rang(queue_deflate)) {
-        self.mmio.served(queue_deflate);
-        served += try self.drain(memory, queue_deflate);
+    if (self.transport.rang(queue_deflate)) {
+        self.transport.served(queue_deflate);
+        const taken = try self.drain(memory, queue_deflate);
+        if (taken > 0) self.transport.raise(queue_deflate);
+        served += taken;
     }
-    if (served > 0) self.mmio.raise();
     return served;
 }
 
@@ -362,7 +366,7 @@ const Fixture = struct {
         std.mem.writeInt(u16, ring[2..4], self.published[which], .little);
         std.mem.writeInt(u16, ring[4..6], 0, .little);
 
-        self.balloon.mmio.notified |= @as(u32, 1) << @intCast(which);
+        self.balloon.transport.notified |= @as(u32, 1) << @intCast(which);
     }
 
     /// The page number of one page inside the guest's memory.
