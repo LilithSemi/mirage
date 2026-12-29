@@ -112,9 +112,9 @@ const verity_salt_hex = "6d69726167650001";
 
 /// What the log says when the root came through the verity target. The kernel picks the device
 /// number for the mapped device when it is built, so the number is not what tells the two apart:
-/// the root is named as the mapped device on the command line, and only the verity target can
-/// produce it.
-const verity_device = "device-mapper: verity: sha256 using";
+/// the mapped device is made from a table that names only the verity target, so it is there only
+/// when that target took the table.
+const verity_device = "device-mapper: ioctl: dm-0 (root) is ready";
 
 const options = @import("boot-options");
 

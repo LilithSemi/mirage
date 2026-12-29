@@ -33,7 +33,7 @@ const guest_init = @embedFile("guest-init");
 
 const ram_base = 0x4000_0000;
 /// Smaller than the boot test uses, because this one copies all of it twice.
-const ram_size = 128 << 20;
+const ram_size = 256 << 20;
 const uart_base = 0x0900_0000;
 
 /// Where the guest is stopped and moved. Far enough in that the kernel is running and has
