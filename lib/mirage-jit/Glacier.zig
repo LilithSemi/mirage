@@ -850,7 +850,7 @@ test "a kernel takes what its lanes found back to the scalar side" {
         vle32(1, 1),
 
         // Every lane ored together, into lane zero.
-        opmvv(0x0a, 2, 1, 0),
+        opmvv(0x02, 2, 1, 0),
         rv.addi(.x3, .x1, 64),
         vse32(2, 3),
         // Lane zero to a scalar register.
