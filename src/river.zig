@@ -54,6 +54,12 @@ clint: device.Clint,
 plic: device.Plic,
 uart: device.Uart16550,
 sdio: device.Sdio,
+ctrl_proto: device.CtrlProto,
+reset: device.ResetController,
+/// How often the guest has reset the machine.
+restarts: u32,
+spd_bytes: [Board.spd_info_len]u8,
+spd_info: device.Store,
 devices: [Board.max_entries + 1]Bus.Device,
 bus: Bus,
 cpu: river.River,
@@ -118,6 +124,16 @@ pub fn create(gpa: std.mem.Allocator, blob: []const u8, media: Media, sink: *std
     self.flash = .{ .store = flash_bytes };
     self.plic = .{ .sources = layout.plic_sources, .contexts = 2 };
     self.uart = .{ .sink = sink, .shift = if (layout.find(.uart)) |one| one.shift else 0 };
+    self.reset = .{};
+    self.restarts = 0;
+    self.ctrl_proto = .{};
+    const name_len = @min(layout.model.len, self.ctrl_proto.soc_name.len - 1);
+    @memcpy(self.ctrl_proto.soc_name[0..name_len], layout.model[0..name_len]);
+    // The read of the memory module ended and nothing answered, because there is no module. The
+    // firmware then keeps the size the tree gives.
+    self.spd_bytes = @splat(0);
+    std.mem.writeInt(u32, self.spd_bytes[0..4], 0x9, .little);
+    self.spd_info = .{ .bytes = &self.spd_bytes, .writable = false };
     self.sdio = .{ .blocks = card_bytes.len / card_block, .image = card_bytes, .memory = &self.memory };
 
     // The order matters: the clock reads the hart, the clint reads the clock, and the hart reads the
@@ -150,6 +166,9 @@ pub fn create(gpa: std.mem.Allocator, blob: []const u8, media: Media, sink: *std
                 break :flash self.flash.device(base, entry.window.len);
             },
             .clint => self.clint.device(base),
+            .ctrl_proto => self.ctrl_proto.device(base),
+            .spd_info => self.spd_info.device(base),
+            .reset => self.reset.device(base),
             .plic => self.plic.device(base),
             .uart => wide: {
                 self.addService(self.uart.service(entry.irq));
@@ -269,14 +288,48 @@ pub fn go(self: *Machine, instructions: u64, host: ?core.Launch.Host) core.Launc
     const hv = self.cpu.backend();
     if (!self.cpu.added) _ = try hv.addVcpu();
     const quantum: u64 = self.cpu.quantum;
-    return core.Launch.run(hv, 0, .{
-        .bus = &self.bus,
-        .memory = &self.memory,
-        .controller = self.controller(),
-        .services = self.services[0..self.service_count],
-        .exits = (instructions + quantum - 1) / quantum,
-        .host = host,
-    });
+    var gate: Gate = .{ .machine = self, .next = host };
+    while (true) {
+        const reason = try core.Launch.run(hv, 0, .{
+            .bus = &self.bus,
+            .memory = &self.memory,
+            .controller = self.controller(),
+            .services = self.services[0..self.service_count],
+            .exits = (instructions + quantum - 1) / quantum,
+            .host = .{ .ctx = &gate, .step = Gate.step },
+        });
+        if (!self.reset.asked) return reason;
+        self.restart();
+    }
+}
+
+/// Stops the run loop when the guest asks for a reset, and asks the caller's host otherwise.
+const Gate = struct {
+    machine: *Machine,
+    next: ?core.Launch.Host,
+
+    fn step(ctx: *anyopaque) bool {
+        const self: *Gate = @ptrCast(@alignCast(ctx));
+        if (self.machine.reset.asked) return false;
+        const next = self.next orelse return true;
+        return next.step(next.ctx);
+    }
+};
+
+/// Put the hart and the devices back as they are after a reset. Memory and the card keep what
+/// they hold, as on the board.
+fn restart(self: *Machine) void {
+    const flash = self.layout.find(.flash).?.window.base;
+    self.cpu.hart = .{ .bus = &self.bus, .pc = flash + self.layout.fsbl_offset, .ticks = self.clock.ticks() };
+    self.clint = .{ .ticks = self.clock.ticks(), .harts = 1 };
+    self.plic = .{ .sources = self.layout.plic_sources, .contexts = 2 };
+    const sink = self.uart.sink;
+    const watch = self.uart.watch;
+    const said = self.uart.said;
+    self.uart = .{ .sink = sink, .shift = self.uart.shift, .watch = watch, .said = said };
+    self.sdio = .{ .blocks = self.sdio.blocks, .image = self.card_bytes, .memory = &self.memory };
+    self.reset.take();
+    self.restarts += 1;
 }
 
 /// Ends a run when the guest has said what it was waited on to say, or when the time is up.
@@ -757,6 +810,30 @@ test "weir's firmware reads the card, finds the boot program on it and loads it"
     const said = sink.written();
     try testing.expect(std.mem.indexOf(u8, said, size) != null);
     try testing.expect(std.mem.indexOf(u8, said, "[boot] booting \\EFI\\BOOT\\BOOTRISCV64.EFI from device 0") != null);
+}
+
+test "a reset the guest asks for starts the first stage again and keeps memory" {
+    var sink: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer sink.deinit();
+    const machine = try testMachine(.{ .reset = true }, .{}, &sink.writer);
+    defer machine.destroy();
+
+    // t0 holds the controller's base and t1 the key, which goes to the register at 0x30.
+    const key = device.ResetController.reset_key;
+    place(machine, ram_base, &.{
+        lui(5, 0x10003),
+        lui(6, (key + 0x800) >> 12),
+        addi(6, 6, key & 0xfff),
+        (6 << 20) | (5 << 15) | (2 << 12) | (1 << 25) | (16 << 7) | 0x23,
+        jump_back,
+    });
+    machine.cpu.hart.pc = ram_base;
+    machine.cpu.quantum = 8;
+    _ = machine.go(16, null) catch |err| try testing.expectEqual(error.ExitsExhausted, err);
+
+    try testing.expectEqual(@as(u32, 1), machine.restarts);
+    try testing.expectEqual(@as(u64, 4), machine.bus.read(0x1000_3000 + device.ResetController.reg.status, .word));
+    try testing.expectEqual(@as(u64, lui(5, 0x10003)), machine.bus.read(ram_base, .word));
 }
 
 test "a board's memory is as large as its tree says" {

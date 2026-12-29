@@ -83,6 +83,8 @@ pub const Glacier = @import("mirage-device/Glacier.zig");
 pub const FwCfg = @import("mirage-device/FwCfg.zig");
 pub const NorFlash = @import("mirage-device/NorFlash.zig");
 pub const Store = @import("mirage-device/Store.zig");
+pub const CtrlProto = @import("mirage-device/CtrlProto.zig");
+pub const ResetController = @import("mirage-device/ResetController.zig");
 pub const Clint = @import("mirage-device/Clint.zig");
 pub const Plic = @import("mirage-device/Plic.zig");
 pub const Sdio = @import("mirage-device/Sdio.zig");
@@ -114,6 +116,8 @@ test {
     _ = NorFlash;
     _ = Store;
     _ = Clint;
+    _ = ResetController;
+    _ = CtrlProto;
     _ = Plic;
     _ = Sdio;
     _ = virtio.Queue;

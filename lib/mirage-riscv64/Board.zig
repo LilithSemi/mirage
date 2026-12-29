@@ -7,7 +7,7 @@ const testing = @import("mirage-testing");
 
 const Board = @This();
 
-pub const Kind = enum { maskrom, flash, sram, clint, plic, uart, sdhci };
+pub const Kind = enum { maskrom, flash, sram, clint, plic, uart, sdhci, ctrl_proto, spd_info, reset };
 
 pub const Window = struct {
     base: u64,
@@ -21,6 +21,8 @@ pub const Window = struct {
 pub const Entry = struct { kind: Kind, window: Window, irq: u32 = 0, shift: u2 = 0 };
 
 pub const max_entries = 16;
+/// The bytes of the memory controller's `spd_info` block.
+pub const spd_info_len = 64;
 pub const max_skipped = 32;
 const max_depth = 8;
 
@@ -37,6 +39,8 @@ plic_sources: u32,
 /// Where the first stage and the firmware start in the flash.
 fsbl_offset: u64,
 firmware_offset: ?u64,
+/// The `model` of the root node. It points into the blob.
+model: []const u8,
 
 pub const Error = error{
     BadTree,
@@ -62,6 +66,8 @@ const Node = struct {
     interrupts: []const u8 = "",
     extended: []const u8 = "",
     reg_shift: u32 = 0,
+    spd_base: []const u8 = "",
+    spd_size: u32 = 0,
     ndev: u32 = 0,
 
     fn is(self: Node, name: []const u8) bool {
@@ -106,6 +112,7 @@ pub fn parse(blob: []const u8) Error!Board {
         .plic_sources = 0,
         .fsbl_offset = 0,
         .firmware_offset = null,
+        .model = "",
     };
     var fsbl: ?u64 = null;
 
@@ -123,6 +130,8 @@ pub fn parse(blob: []const u8) Error!Board {
                 node.address_cells = cell(prop.value, 0) orelse return error.BadTree;
             } else if (std.mem.eql(u8, prop.name, "#size-cells")) {
                 node.size_cells = cell(prop.value, 0) orelse return error.BadTree;
+            } else if (depth == 1 and std.mem.eql(u8, prop.name, "model")) {
+                self.model = text;
             } else if (std.mem.eql(u8, prop.name, "compatible")) {
                 node.compatible = prop.value;
             } else if (std.mem.eql(u8, prop.name, "device_type")) {
@@ -137,6 +146,10 @@ pub fn parse(blob: []const u8) Error!Board {
                 node.extended = prop.value;
             } else if (std.mem.eql(u8, prop.name, "reg-shift")) {
                 node.reg_shift = cell(prop.value, 0) orelse return error.BadTree;
+            } else if (std.mem.eql(u8, prop.name, "harbor,spd-info-base")) {
+                node.spd_base = prop.value;
+            } else if (std.mem.eql(u8, prop.name, "harbor,spd-info-size")) {
+                node.spd_size = cell(prop.value, 0) orelse return error.BadTree;
             } else if (std.mem.eql(u8, prop.name, "riscv,ndev")) {
                 node.ndev = cell(prop.value, 0) orelse return error.BadTree;
             }
@@ -159,6 +172,12 @@ pub fn parse(blob: []const u8) Error!Board {
             if (depth != 1 and !parent.is("simple-bus")) continue;
             if (std.mem.eql(u8, node.device_type, "memory")) {
                 self.ram = try window(node, parent);
+                continue;
+            }
+            if (node.spd_base.len > 0) {
+                const base = try number(node.spd_base, 0, @intCast(node.spd_base.len / 4));
+                if (node.spd_size != spd_info_len) return error.BadWindow;
+                try self.append(.{ .kind = .spd_info, .window = .{ .base = base, .len = spd_info_len } });
                 continue;
             }
             try self.add(node, parent);
@@ -198,6 +217,10 @@ fn add(self: *Board, node: Node, parent: Node) Error!void {
         .uart
     else if (node.is("harbor,sdhci"))
         .sdhci
+    else if (node.is("river,ctrl-proto"))
+        .ctrl_proto
+    else if (node.is("harbor,reset-controller"))
+        .reset
     else
         null;
 
@@ -210,6 +233,8 @@ fn add(self: *Board, node: Node, parent: Node) Error!void {
     switch (known) {
         .clint => if (len != device.Clint.len) return error.BadWindow,
         .sdhci => if (len != device.Sdio.len) return error.BadWindow,
+        .ctrl_proto => if (len != device.CtrlProto.len) return error.BadWindow,
+        .reset => if (len != device.ResetController.len) return error.BadWindow,
         .plic => {
             if (len != device.Plic.len) return error.BadWindow;
             if (node.ndev >= device.Plic.max_sources) return error.BadInterrupt;
@@ -225,8 +250,12 @@ fn add(self: *Board, node: Node, parent: Node) Error!void {
             entry.shift = @intCast(node.reg_shift);
             if (len < @as(u64, device.Uart16550.len) << entry.shift) return error.BadWindow;
         },
-        .maskrom, .flash, .sram => {},
+        .maskrom, .flash, .sram, .spd_info => {},
     }
+    try self.append(entry);
+}
+
+fn append(self: *Board, entry: Entry) Error!void {
     if (self.count == max_entries) return error.TooManyDevices;
     self.entries[self.count] = entry;
     self.count += 1;
@@ -253,6 +282,7 @@ pub const Sample = struct {
     flash: bool = true,
     sdhci: bool = true,
     swapped_contexts: bool = false,
+    reset: bool = false,
     /// Adds a device that has no model.
     extra: bool = false,
 };
@@ -301,6 +331,10 @@ pub fn sample(gpa: std.mem.Allocator, options: Sample) ![]u8 {
     if (options.sdhci) {
         try open(&tree, "sdhci@10001000", "harbor,sdhci", 0x1000_1000, 0x1000);
         try tree.propU32("interrupts", 2);
+        try tree.endNode();
+    }
+    if (options.reset) {
+        try open(&tree, "reset-controller@10003000", "harbor,reset-controller", 0x1000_3000, 0x1000);
         try tree.endNode();
     }
     if (options.extra) {

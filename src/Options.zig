@@ -146,7 +146,7 @@ pci: bool = false,
 devices: [max_devices]Device = @splat(.{}),
 device_count: usize = 0,
 /// The machine to run, where a caller named one. Nothing named means the hypervisor this host
-/// has. The settings read the same way a device's do, so `river,soc=delta-v1,board=ulx3s` parses here.
+/// has. The settings read the same way a device's do, so `river,dtb=estuary.dtb` parses here.
 machine: Device = .{},
 /// Where to write what the devices were asked to do. For a caller testing a driver rather than
 /// running a guest: the counts a run prints say how much happened, and this says what.
