@@ -65,9 +65,12 @@ const tap_host: u32 = 0x0202_000a;
 /// Where this machine answers for a guest behind a translator, which reaches it on the loopback.
 const loopback: u32 = 0x0100_007f;
 
+/// Whether the virtio devices are functions on the bridge and interrupt by message.
+const virtio_pci = std.mem.eql(u8, options.virtio, "pci");
+
 /// Whether the guest is given a pci host bridge. Needs a kernel with the generic host bridge
 /// driver built in, so it is a gate of its own.
-const pci_on = options.pci or options.glacier;
+const pci_on = options.pci or options.glacier or virtio_pci;
 
 /// Whether a glacier card sits behind the bridge. A card needs a bridge, so this brings one.
 const glacier_on = options.glacier;
@@ -177,6 +180,50 @@ fn drop() void {
 
 /// One of the CPUs the guest brings up itself. It waits inside the hypervisor until the guest asks
 /// for it, and what it returns is not reported: the first CPU is the one that says how the run ended.
+/// Hands a message a pci function sent to the kernel, and counts them.
+const Messages = struct {
+    vm: *backend.kvm.Vm,
+    sent: usize = 0,
+    failed: usize = 0,
+
+    fn send(ctx: *anyopaque, requester: u16, address: u64, data: u32) void {
+        const self: *Messages = @ptrCast(@alignCast(ctx));
+        self.sent += 1;
+        _ = self.vm.signalMsi(address, data, requester) catch {
+            self.failed += 1;
+        };
+    }
+};
+
+/// Puts each virtio device where this run has them, the way the runner does.
+const Wiring = struct {
+    devices: []device.Device,
+    services: []device.Service,
+    bridge: *device.PciHost,
+    messages: *Messages,
+    functions: [5]device.virtio.Pci = undefined,
+    on_bus: usize = 1,
+    serviced: usize = 0,
+
+    fn add(self: *Wiring, window: device.Device, transport: *device.virtio.Transport, work: device.Service) void {
+        var served = work;
+        if (virtio_pci) {
+            std.debug.assert(self.functions[self.serviced].attach(
+                transport,
+                self.bridge,
+                .{ .device = @intCast(2 + self.serviced) },
+                .{ .ctx = self.messages, .send = Messages.send },
+            ));
+            served.intid = null;
+        } else {
+            self.devices[self.on_bus] = window;
+            self.on_bus += 1;
+        }
+        self.services[self.serviced] = served;
+        self.serviced += 1;
+    }
+};
+
 fn driveCpu(hv: backend.Backend, id: backend.Backend.VcpuId, driving: core.Launch.Run) void {
     _ = core.Launch.run(hv, id, driving) catch {};
 }
@@ -436,12 +483,14 @@ test "a real linux kernel boots far enough to speak" {
         .ram_size = ram_size,
         .cpus = cpus,
         .uart_base = uart_base,
-        .vsock = channel_on,
-        .balloon = balloon_on,
-        .net = net_on or nat_on or tap_on,
+        .vsock = channel_on and !virtio_pci,
+        .balloon = balloon_on and !virtio_pci,
+        .net = (net_on or nat_on or tap_on) and !virtio_pci,
         .tpm = chip_on,
         .pci = pci_on,
-        .share = share_on,
+        .its = virtio_pci,
+        .block_device = !virtio_pci,
+        .share = share_on and !virtio_pci,
     });
 
     var block: device.virtio.Block = undefined;
@@ -631,37 +680,32 @@ test "a real linux kernel boots far enough to speak" {
     var bridge_memory: device.PciHost.Window = .{ .host = &bridge, .at = arm64.fdt.pci_memory_base };
     var bridge_memory64: device.PciHost.Window = .{ .host = &bridge, .at = arm64.fdt.pci_memory64_base };
 
+    var translator: ?backend.kvm.Its = if (virtio_pci)
+        try backend.kvm.Its.create(&machine.vm, arm64.fdt.its_base)
+    else
+        null;
+    defer if (translator) |*each| each.deinit();
+
     var devices: [10]device.Device = undefined;
     var services: [5]device.Service = undefined;
     devices[0] = serial.device(uart_base);
-    devices[1] = block.device(arm64.fdt.virtio_base);
-    services[0] = block.service(arm64.fdt.virtio_intid);
-    var on_bus: usize = 2;
-    var serviced: usize = 1;
+    var messages: Messages = .{ .vm = &machine.vm };
+    var wiring: Wiring = .{ .devices = &devices, .services = &services, .bridge = &bridge, .messages = &messages };
+    wiring.add(block.device(arm64.fdt.virtio_base), &block.transport, block.service(arm64.fdt.virtio_intid));
     if (channel_on) {
-        devices[on_bus] = channel.device(arm64.fdt.vsock_base);
-        services[serviced] = channel.service(arm64.fdt.vsock_intid);
-        on_bus += 1;
-        serviced += 1;
+        wiring.add(channel.device(arm64.fdt.vsock_base), &channel.transport, channel.service(arm64.fdt.vsock_intid));
     }
     if (balloon_on) {
-        devices[on_bus] = balloon.device(arm64.fdt.balloon_base);
-        services[serviced] = balloon.service(arm64.fdt.balloon_intid);
-        on_bus += 1;
-        serviced += 1;
+        wiring.add(balloon.device(arm64.fdt.balloon_base), &balloon.transport, balloon.service(arm64.fdt.balloon_intid));
     }
     if (net_on or nat_on or tap_on) {
-        devices[on_bus] = card.device(arm64.fdt.net_base);
-        services[serviced] = card.service(arm64.fdt.net_intid);
-        on_bus += 1;
-        serviced += 1;
+        wiring.add(card.device(arm64.fdt.net_base), &card.transport, card.service(arm64.fdt.net_intid));
     }
     if (share_on) {
-        devices[on_bus] = shared_fs.device(arm64.fdt.fs_base);
-        services[serviced] = shared_fs.service(arm64.fdt.fs_intid);
-        on_bus += 1;
-        serviced += 1;
+        wiring.add(shared_fs.device(arm64.fdt.fs_base), &shared_fs.transport, shared_fs.service(arm64.fdt.fs_intid));
     }
+    var on_bus = wiring.on_bus;
+    const serviced = wiring.serviced;
     if (chip_on) {
         // The chip answers reads and writes only, so it goes on the bus and needs no service.
         devices[on_bus] = chip.device(arm64.fdt.tpm_base);
@@ -915,6 +959,12 @@ test "a real linux kernel boots far enough to speak" {
                 .{which},
             )) != null);
         }
+    }
+
+    if (virtio_pci) {
+        try std.testing.expect(std.mem.indexOf(u8, log, "virtio-pci 0000:00:02.0") != null);
+        try std.testing.expect(messages.sent > 0);
+        try std.testing.expectEqual(@as(usize, 0), messages.failed);
     }
 
     // The timer reached the guest through the interrupt controller. Without the

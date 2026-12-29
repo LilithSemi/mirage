@@ -397,6 +397,9 @@ pub fn build(b: *std.Build) void {
         boot_options.addOption([]const u8, "kernel_path", kernel_path);
         boot_options.addOption([]const u8, "rootfs", rootfs);
         boot_options.addOption(bool, "vsock", vsock);
+        // Where the virtio devices sit: in windows of their own, or as functions on a pci bridge.
+        const virtio = b.option([]const u8, "virtio", "mmio or pci") orelse "mmio";
+        boot_options.addOption([]const u8, "virtio", virtio);
         // Checking the root block by block needs the verity target and the command line
         // device builder in the kernel, both of which are modules by default.
         const verity = b.option(bool, "verity", "Check the erofs root against a hash tree") orelse false;
