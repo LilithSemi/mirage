@@ -221,11 +221,11 @@ const VirtioBus = struct {
     fn add(
         self: *VirtioBus,
         on_pci: bool,
-        window: device.Bus.Device,
+        window: ?device.Bus.Device,
         transport: *device.virtio.Transport,
         work: device.Service,
     ) void {
-        if (!on_pci) return self.attached.addServed(window, work);
+        if (!on_pci) return self.attached.addServed(window.?, work);
 
         std.debug.assert(self.functions[self.count].attach(
             transport,
@@ -1012,6 +1012,11 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []cons
             card.service(platform.net.intid),
         );
     }
+    var gpu_card: device.virtio.Gpu = undefined;
+    const wanted_gpu = options.asked("virtio-gpu-pci");
+    if (wanted_gpu) |each| gpu_card.init(gpa, try each.gpu());
+    defer if (wanted_gpu != null) gpu_card.deinit();
+    if (wanted_gpu != null) virtio.add(true, null, &gpu_card.transport, gpu_card.service());
     var bus = attached.bus();
 
     if (came_back) |parts| {

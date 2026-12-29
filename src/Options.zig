@@ -44,6 +44,7 @@ pub const usage =
     \\  --pci yes             give the guest a pci host bridge
     \\  --device <spec>       add a device, as `name,setting=value`
     \\                        virtio-blk-pci, virtio-net-pci, virtio-vsock-pci,
+    \\                        virtio-gpu-pci[,xres=<n>][,yres=<n>][,max_hostmem=<size>]
     \\                        virtio-balloon-pci, virtio-fs-pci put what --disk, --nat,
     \\                        --vsock, --memory-limit or --share gave on the bridge
     \\                        glacier-pci[,board=<name>][,romfile=<path>]
@@ -202,6 +203,18 @@ pub const Device = struct {
         return std.fmt.parseInt(u64, said, 10);
     }
 
+    /// The screen and memory settings of a `virtio-gpu-pci`, under the names QEMU uses.
+    pub fn gpu(self: Device) !device.virtio.Gpu.Settings {
+        const unless: device.virtio.Gpu.Settings = .{};
+        const width = try device.Settings.numberOr(self.settings, "xres", unless.width);
+        const height = try device.Settings.numberOr(self.settings, "yres", unless.height);
+        const max_hostmem = try device.Settings.numberOr(self.settings, "max_hostmem", unless.max_hostmem);
+        if (width == 0 or height == 0 or width > max_screen or height > max_screen) return error.BadNumber;
+        return .{ .width = @intCast(width), .height = @intCast(height), .max_hostmem = max_hostmem };
+    }
+
+    const max_screen = 16384;
+
     /// What a setting says, or nothing where it was not given. The device library reads these,
     /// because a device is what knows which settings it has.
     pub fn get(self: Device, key: []const u8) ?[]const u8 {
@@ -230,9 +243,10 @@ const virtio_devices = [_][]const u8{
     "virtio-vsock-pci",
     "virtio-balloon-pci",
     "virtio-fs-pci",
+    "virtio-gpu-pci",
 };
 
-pub const Virtio = enum { blk, net, vsock, balloon, fs };
+pub const Virtio = enum { blk, net, vsock, balloon, fs, gpu };
 
 /// Whether the caller put this device on the bridge. One they did not name stays memory mapped.
 pub fn onPci(self: *const Options, which: Virtio) bool {
@@ -254,6 +268,8 @@ fn backed(self: *const Options, which: Virtio) bool {
         .vsock => self.vsock != null,
         .balloon => self.limit != null,
         .fs => self.share_count > 0,
+        // It shows nothing yet, so it needs nothing behind it.
+        .gpu => true,
     };
 }
 
@@ -565,6 +581,12 @@ pub fn complain(self: Options, out: *std.Io.Writer, cpu_room: u64) !bool {
         }
         // A card is described by numbers the caller gives, and one nobody could build is the
         // caller being wrong. Said here, before the guest starts, rather than asserted at launch.
+        if (std.mem.eql(u8, each.name, "virtio-gpu-pci")) {
+            _ = each.gpu() catch {
+                try out.writeAll("virtio-gpu-pci: xres, yres and max_hostmem are numbers, and a screen is up to 16384 wide and high\n");
+                return true;
+            };
+        }
         if (std.mem.eql(u8, each.name, "glacier-pci")) {
             _ = each.glacier() catch |what| {
                 try out.print("glacier-pci: {s}\n", .{device.Glacier.Build.trouble(what)});
@@ -587,6 +609,7 @@ pub fn complain(self: Options, out: *std.Io.Writer, cpu_room: u64) !bool {
                     .vsock => "--vsock",
                     .balloon => "--memory-limit",
                     .fs => "--share",
+                    .gpu => unreachable,
                 },
             });
             return true;
@@ -625,6 +648,24 @@ test "a virtio device on the bridge asks for the bridge and needs a backend" {
 
     const bare = try parse(&.{ "--kernel", "k", "--device", "virtio-net-pci" });
     try std.testing.expect(try bare.complain(&out, 64));
+}
+
+test "a gpu takes the settings qemu names, and refuses a screen with no width" {
+    var said: [2048]u8 = undefined;
+    var out = std.Io.Writer.fixed(&said);
+
+    const plain = try parse(&.{ "--kernel", "k", "--device", "virtio-gpu-pci" });
+    try std.testing.expect(plain.onPci(.gpu));
+    try std.testing.expectEqual(@as(u32, 1024), (try plain.asked("virtio-gpu-pci").?.gpu()).width);
+
+    const sized = try parse(&.{ "--kernel", "k", "--device", "virtio-gpu-pci,xres=800,yres=600,max_hostmem=64M" });
+    const settings = try sized.asked("virtio-gpu-pci").?.gpu();
+    try std.testing.expectEqual(@as(u32, 600), settings.height);
+    try std.testing.expectEqual(@as(u64, 64 << 20), settings.max_hostmem);
+    try std.testing.expect(!try sized.complain(&out, 64));
+
+    const flat = try parse(&.{ "--kernel", "k", "--device", "virtio-gpu-pci,xres=0" });
+    try std.testing.expect(try flat.complain(&out, 64));
 }
 
 test "a device with no settings is still a device" {
