@@ -194,6 +194,52 @@ fn driveTracked(
     host.driveCpu(hv, id, options);
 }
 
+/// Hands a message a pci function sent to the kernel.
+const Messages = struct {
+    vm: *backend.kvm.Vm,
+    failed: usize = 0,
+
+    fn send(ctx: *anyopaque, requester: u16, address: u64, data: u32) void {
+        const self: *Messages = @ptrCast(@alignCast(ctx));
+        _ = self.vm.signalMsi(address, data, requester) catch {
+            self.failed += 1;
+        };
+    }
+};
+
+/// Where each virtio device goes: a window of its own, or a function on the bridge.
+const VirtioBus = struct {
+    attached: *Attached,
+    bridge: *device.PciHost,
+    messages: *Messages,
+    functions: [std.enums.values(Options.Virtio).len]device.virtio.Pci = undefined,
+    count: u5 = 0,
+
+    /// The first slot after the card's.
+    const first_slot = 2;
+
+    fn add(
+        self: *VirtioBus,
+        on_pci: bool,
+        window: device.Bus.Device,
+        transport: *device.virtio.Transport,
+        work: device.Service,
+    ) void {
+        if (!on_pci) return self.attached.addServed(window, work);
+
+        std.debug.assert(self.functions[self.count].attach(
+            transport,
+            self.bridge,
+            .{ .device = first_slot + self.count },
+            .{ .ctx = self.messages, .send = Messages.send },
+        ));
+        self.count += 1;
+        var lineless = work;
+        lineless.intid = null;
+        self.attached.serve(lineless);
+    }
+};
+
 /// Turns the card's window into memory the first time a guest reaches it with an instruction the
 /// hypervisor cannot decode.
 ///
@@ -476,6 +522,11 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []cons
 
     var gic = try backend.platform.createController(&machine.vm, options.cpus);
     defer gic.deinit();
+    var translator: ?backend.platform.Translator = if (options.anyOnPci())
+        try backend.platform.createTranslator(&machine.vm)
+    else
+        null;
+    defer if (translator) |*each| each.deinit();
 
     var manifest: Manifest = .{};
     defer manifest.deinit(gpa);
@@ -563,14 +614,15 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []cons
         .uart_base = uart_base,
         .rng_seed = &seed,
         .rootfs_verity = options.root_hash,
-        .block_device = disk != null,
-        .vsock = options.vsock != null,
-        .balloon = options.limit != null,
-        .net = options.net != null or options.nat or options.tap != null,
+        .block_device = disk != null and !options.onPci(.blk),
+        .vsock = options.vsock != null and !options.onPci(.vsock),
+        .balloon = options.limit != null and !options.onPci(.balloon),
+        .net = (options.net != null or options.nat or options.tap != null) and !options.onPci(.net),
         .tpm = options.tpm != null,
         .pci = options.pci,
-        .share = options.share_count > 0,
+        .share = options.share_count > 0 and !options.onPci(.fs),
     };
+    if (comptime @import("builtin").cpu.arch == .aarch64) launch_config.its = options.anyOnPci();
 
     // The LAUNCH commands issue through this /dev/sev fd, held open from start through finish.
     var sev_dev: ?std.posix.fd_t = null;
@@ -776,8 +828,16 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []cons
         attached.add(serial.device(platform.serial.addr));
     }
 
+    var bridge: device.PciHost = .{};
+    var messages: Messages = .{ .vm = &machine.vm };
+    var virtio: VirtioBus = .{ .attached = &attached, .bridge = &bridge, .messages = &messages };
     if (sharing) {
-        attached.addServed(shared_fs.device(platform.fs.addr), shared_fs.service(platform.fs.intid));
+        virtio.add(
+            options.onPci(.fs),
+            shared_fs.device(platform.fs.addr),
+            &shared_fs.transport,
+            shared_fs.service(platform.fs.intid),
+        );
     }
     if (options.tpm != null) attached.add(chip.device(platform.tpm.addr));
 
@@ -792,7 +852,6 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []cons
     if (vars != null) attached.add(store.device(vars_at, vars_room));
     // Config space says where a region is and the windows are the regions, so all three belong to
     // one bridge. They are separate devices on the bus because they are separate spaces.
-    var bridge: device.PciHost = .{};
     var bridge_memory: device.PciHost.Window = .{
         .host = &bridge,
         .at = if (platform.pci) |each| each.memory.at else 0,
@@ -922,16 +981,36 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []cons
         std.debug.assert(bridge.add(gpu.function(.{ .device = 1 })));
     }
     if (disk != null) {
-        attached.addServed(block.device(platform.virtio.addr), block.service(platform.virtio.intid));
+        virtio.add(
+            options.onPci(.blk),
+            block.device(platform.virtio.addr),
+            &block.transport,
+            block.service(platform.virtio.intid),
+        );
     }
     if (options.vsock != null) {
-        attached.addServed(channel.device(platform.vsock.addr), channel.service(platform.vsock.intid));
+        virtio.add(
+            options.onPci(.vsock),
+            channel.device(platform.vsock.addr),
+            &channel.transport,
+            channel.service(platform.vsock.intid),
+        );
     }
     if (options.limit != null) {
-        attached.addServed(balloon.device(platform.balloon.addr), balloon.service(platform.balloon.intid));
+        virtio.add(
+            options.onPci(.balloon),
+            balloon.device(platform.balloon.addr),
+            &balloon.transport,
+            balloon.service(platform.balloon.intid),
+        );
     }
     if (options.net != null or options.nat or options.tap != null) {
-        attached.addServed(card.device(platform.net.addr), card.service(platform.net.intid));
+        virtio.add(
+            options.onPci(.net),
+            card.device(platform.net.addr),
+            &card.transport,
+            card.service(platform.net.intid),
+        );
     }
     var bus = attached.bus();
 
@@ -1214,6 +1293,9 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []cons
                 try say.print("glacier: {d} warps were stopped mid kernel, the first at word {d}\n", .{ each.stopped, each.stopped_at / 4 });
             }
         }
+    }
+    if (messages.failed != 0) {
+        try say.print("pci: the kernel refused {d} messages\n", .{messages.failed});
     }
     if (bridge.unanswered != 0) {
         try say.print("pci: {d} accesses reached a region with nobody to answer them\n", .{bridge.unanswered});

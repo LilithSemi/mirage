@@ -241,6 +241,10 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []cons
     // A named machine runs on this program alone, so no hypervisor is opened for it.
     if (options.machine.name.len > 0) return river_machine.run(gpa, io, out, say, options);
     if (try options.complain(say, arm64.fdt.cpusThatFit(ram_base))) return;
+    if (options.anyOnPci()) {
+        try say.writeAll("virtio devices on the bridge need message interrupts, which this host does not have yet\n");
+        return;
+    }
     if (options.restore != null or options.save != null) {
         try say.writeAll("moving a guest is not written for this hypervisor yet\n");
         return;

@@ -152,6 +152,8 @@ pub const Config = struct {
     tpm: bool = false,
     /// Whether the guest is told it has a pci host bridge.
     pci: bool = false,
+    /// Whether the guest is told it has an interrupt translation service.
+    its: bool = false,
     /// Where firmware keeps its variables, for a launch that starts firmware. Without it the tree
     /// names one bank of flash, firmware passes over it as its own image, and finds nowhere to
     /// put them.
@@ -251,6 +253,7 @@ pub fn prepare(
         .share = config.share,
         .tpm = config.tpm,
         .pci = config.pci,
+        .its = config.its,
     };
 
     // A guest with a chip is given the list of measurements to go with it, because a register says
@@ -386,6 +389,7 @@ fn prepareFirmware(
         .share = config.share,
         .tpm = config.tpm,
         .pci = config.pci,
+        .its = config.its,
         // Firmware reads this device before it reaches any of its own code, so a machine that
         // starts firmware has one and a machine that starts a kernel does not.
         .fw_cfg = true,

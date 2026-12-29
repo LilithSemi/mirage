@@ -120,8 +120,13 @@ pub const Attached = struct {
 
     /// A device that has work to do between exits as well as a window to answer.
     pub fn addServed(self: *Attached, one: device.Device, work: device.Service) void {
-        std.debug.assert(self.service_count < self.services.len);
         self.add(one);
+        self.serve(work);
+    }
+
+    /// Work for a device whose window something else answers, such as the bridge.
+    pub fn serve(self: *Attached, work: device.Service) void {
+        std.debug.assert(self.service_count < self.services.len);
         self.services[self.service_count] = work;
         self.service_count += 1;
     }

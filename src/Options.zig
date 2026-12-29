@@ -43,6 +43,9 @@ pub const usage =
     \\  --tpm <path>          a socket a security chip is listening on
     \\  --pci yes             give the guest a pci host bridge
     \\  --device <spec>       add a device, as `name,setting=value`
+    \\                        virtio-blk-pci, virtio-net-pci, virtio-vsock-pci,
+    \\                        virtio-balloon-pci, virtio-fs-pci put what --disk, --nat,
+    \\                        --vsock, --memory-limit or --share gave on the bridge
     \\                        glacier-pci[,board=<name>][,romfile=<path>]
     \\                          [,window=<addr>][,windowsize=<size>][,wide][,dram=<size>]
     \\                          [,deaf-memory]
@@ -218,7 +221,41 @@ pub const Device = struct {
 /// The names are the shape a caller coming from another virtual machine monitor expects: what the
 /// device is, then the bus it is on. A virtio device behind the bridge would be `virtio-net-pci`
 /// by the same rule.
-pub const known_devices = [_][]const u8{"glacier-pci"};
+pub const known_devices = [_][]const u8{"glacier-pci"} ++ virtio_devices;
+
+/// The virtio devices that can sit on the bridge, in the order of `Virtio`.
+const virtio_devices = [_][]const u8{
+    "virtio-blk-pci",
+    "virtio-net-pci",
+    "virtio-vsock-pci",
+    "virtio-balloon-pci",
+    "virtio-fs-pci",
+};
+
+pub const Virtio = enum { blk, net, vsock, balloon, fs };
+
+/// Whether the caller put this device on the bridge. One they did not name stays memory mapped.
+pub fn onPci(self: *const Options, which: Virtio) bool {
+    return self.asked(virtio_devices[@backingInt(which)]) != null;
+}
+
+pub fn anyOnPci(self: *const Options) bool {
+    for (std.enums.values(Virtio)) |which| {
+        if (self.onPci(which)) return true;
+    }
+    return false;
+}
+
+/// Whether the run gives this device something to be.
+fn backed(self: *const Options, which: Virtio) bool {
+    return switch (which) {
+        .blk => self.disk != null,
+        .net => self.nat or self.net != null or self.tap != null,
+        .vsock => self.vsock != null,
+        .balloon => self.limit != null,
+        .fs => self.share_count > 0,
+    };
+}
 
 /// The machines this program runs. A name that is not one of these is a machine nobody builds.
 pub const known_machines = [_][]const u8{"river"};
@@ -535,6 +572,26 @@ pub fn complain(self: Options, out: *std.Io.Writer, cpu_room: u64) !bool {
             };
         }
     }
+    for (std.enums.values(Virtio)) |which| {
+        if (!self.onPci(which)) continue;
+        if (self.machine.name.len > 0) {
+            try out.print("{s} goes on the bridge of a hypervisor guest\n", .{virtio_devices[@backingInt(which)]});
+            return true;
+        }
+        if (!self.backed(which)) {
+            try out.print("{s} has nothing behind it, which takes {s}\n", .{
+                virtio_devices[@backingInt(which)],
+                switch (which) {
+                    .blk => "--disk",
+                    .net => "--nat, --net or --tap",
+                    .vsock => "--vsock",
+                    .balloon => "--memory-limit",
+                    .fs => "--share",
+                },
+            });
+            return true;
+        }
+    }
     if (self.cpus > cpu_room) {
         try out.print("the machine this describes has room for {d} cpus\n", .{cpu_room});
         return true;
@@ -554,6 +611,20 @@ test "a device is a name and the settings after it" {
 
     // And a card needs a bridge, so asking for one asks for the other.
     try std.testing.expect(options.pci);
+}
+
+test "a virtio device on the bridge asks for the bridge and needs a backend" {
+    var said: [2048]u8 = undefined;
+    var out = std.Io.Writer.fixed(&said);
+
+    const options = try parse(&.{ "--kernel", "k", "--device", "virtio-blk-pci", "--disk", "d" });
+    try std.testing.expect(options.pci);
+    try std.testing.expect(options.onPci(.blk));
+    try std.testing.expect(!options.onPci(.net));
+    try std.testing.expect(!try options.complain(&out, 64));
+
+    const bare = try parse(&.{ "--kernel", "k", "--device", "virtio-net-pci" });
+    try std.testing.expect(try bare.complain(&out, 64));
 }
 
 test "a device with no settings is still a device" {

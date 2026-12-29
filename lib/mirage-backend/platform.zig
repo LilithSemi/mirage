@@ -17,6 +17,7 @@ const x86_controller = builtin.os.tag == .linux and builtin.cpu.arch == .x86_64;
 
 const Vm = if (builtin.os.tag == .linux) @import("linux/kvm/Vm.zig") else void;
 const Gic = if (own_controller) @import("linux/kvm/Gic.zig") else void;
+const Its = if (own_controller) @import("linux/kvm/Its.zig") else void;
 const X86Irq = if (x86_controller) @import("linux/kvm/X86Irq.zig") else void;
 
 /// The controller the runner holds. On aarch64 it is the GIC; on x86 it is the irqchip line;
@@ -31,6 +32,20 @@ pub fn createController(vm: *Vm, cpus: u32) !Controller {
     }
     if (comptime x86_controller) return X86Irq.create(vm, cpus);
     _ = .{ vm, cpus };
+    return .{};
+}
+
+/// What turns a device's messages into interrupts. Only an arm64 guest is given one.
+pub const Translator = if (own_controller) Its else struct {
+    pub fn deinit(_: *@This()) void {}
+};
+
+/// Create it after the controller.
+pub fn createTranslator(vm: *Vm) !Translator {
+    if (comptime own_controller) {
+        return Its.create(vm, @import("mirage-arm64").fdt.its_base);
+    }
+    _ = .{vm};
     return .{};
 }
 
