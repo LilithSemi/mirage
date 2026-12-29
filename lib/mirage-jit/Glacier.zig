@@ -110,7 +110,6 @@ const State = extern struct {
     warp: lift.Warp = .{},
     jit: *Jit = undefined,
 };
-
 /// A compiled region, as something to call.
 const Run = *const fn (state: *lift.Warp) callconv(.c) u32;
 
@@ -339,8 +338,9 @@ fn regionFor(self: *Jit, pc: u32, program: []const u32) !Run {
     }
 
     var func = ir.function.Function.init(self.allocator);
-    var began: std.os.linux.timespec = undefined;
-    _ = std.os.linux.clock_gettime(.MONOTONIC, &began);
+    // What a compile cost, which a run reports. The awake clock, so a host that slept mid compile
+    // does not report the sleep as work.
+    const began = std.Io.Clock.now(.awake, self.io);
     defer func.deinit();
 
     lift.region(self.allocator, &func, program, pc, self.lanes) catch {
@@ -360,9 +360,7 @@ fn regionFor(self: *Jit, pc: u32, program: []const u32) !Run {
     // and cannot ask for memory, so what it will need is taken here.
     try self.spent.ensureUnusedCapacity(self.allocator, self.held.items.len + 1);
     try self.held.append(self.allocator, .{ .entry = pc, .code = code, .stamp = self.stamp });
-    var ended: std.os.linux.timespec = undefined;
-    _ = std.os.linux.clock_gettime(.MONOTONIC, &ended);
-    self.compiling += @intCast((ended.sec - began.sec) * std.time.ns_per_s + (ended.nsec - began.nsec));
+    self.compiling += @intCast(began.durationTo(std.Io.Clock.now(.awake, self.io)).nanoseconds);
     self.compiled += 1;
     return self.held.items[self.held.items.len - 1].code.entry(Run, 0);
 }
