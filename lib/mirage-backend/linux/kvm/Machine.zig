@@ -116,12 +116,15 @@ fn cast(ctx: *anyopaque) *Machine {
 }
 
 fn record(self: *Machine, err: anyerror) Backend.Error {
-    if (err == error.UndecodableAccess) {
-        // Where the guest was reaching, so a runner can say which region needs to be memory.
-        for (self.vcpus[0..self.count]) |*each| {
-            if (each.undecodable) |what| {
-                self.undecodable = .{ .at = what.fault_ipa, .syndrome = what.esr_iss };
-                break;
+    // Where the guest was reaching, so a runner can say which region needs to be memory. Only
+    // aarch64 reports an access it could not decode, so only its vcpu holds one.
+    if (comptime @hasField(Vcpu, "undecodable")) {
+        if (err == error.UndecodableAccess) {
+            for (self.vcpus[0..self.count]) |*each| {
+                if (each.undecodable) |what| {
+                    self.undecodable = .{ .at = what.fault_ipa, .syndrome = what.esr_iss };
+                    break;
+                }
             }
         }
     }
