@@ -160,6 +160,9 @@ streams: [max_streams]Stream = @splat(.{}),
 /// carried yet. Counted rather than ignored, because a guest whose traffic disappears in silence looks
 /// like a guest with a broken network.
 unknown: u64 = 0,
+/// IPv6 frames, which a guest sends on its own when a card comes up. This network has no IPv6, so
+/// they are dropped on purpose.
+ip6: u64 = 0,
 streams_refused: u64 = 0,
 streams_opened: u64 = 0,
 /// Translations that could not be made because the table was full.
@@ -194,6 +197,10 @@ pub fn fromGuest(self: *Nat, frame: []const u8, into: []u8) ?[]const u8 {
     switch (outer.kind) {
         .arp => return self.answerArp(frame, into),
         .ip4 => {},
+        .ip6 => {
+            self.ip6 += 1;
+            return null;
+        },
         else => {
             self.unknown += 1;
             return null;
@@ -1174,6 +1181,19 @@ test "a guest opens a connection, sends, is answered, and closes it" {
     try testing.expectEqual(@as(u64, 0), nat.unknown);
 }
 
+test "an ipv6 frame is dropped and is not unknown" {
+    var nat = fixture();
+    defer nat.deinit();
+
+    var frame: [64]u8 = @splat(0);
+    std.mem.writeInt(u16, frame[12..14], @backingInt(net.EtherType.ip6), .big);
+    var answer: [64]u8 = undefined;
+
+    try std.testing.expect(nat.fromGuest(&frame, &answer) == null);
+    try testing.expectEqual(@as(u64, 1), nat.ip6);
+    try testing.expectEqual(@as(u64, 0), nat.unknown);
+}
+
 test "a frame that is not a packet at all is counted rather than guessed at" {
     var nat = fixture();
     defer nat.deinit();
@@ -1184,7 +1204,8 @@ test "a frame that is not a packet at all is counted rather than guessed at" {
 
     // A kind this network does not carry.
     var frame: [64]u8 = undefined;
-    const outer: net.Ethernet = .{ .destination = nat.gateway_mac, .source = nat.guest_mac, .kind = .ip6 };
+    const lldp: net.EtherType = @fromBackingInt(0x88cc);
+    const outer: net.Ethernet = .{ .destination = nat.gateway_mac, .source = nat.guest_mac, .kind = lldp };
     const at = outer.write(&frame) catch unreachable;
     try std.testing.expect(nat.fromGuest(frame[0..at], &answer) == null);
 
