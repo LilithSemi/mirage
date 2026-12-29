@@ -46,8 +46,9 @@ pub const Answering = struct {
 
 pub const Service = struct {
     ctx: *anyopaque,
-    /// The interrupt this device sends, as the controller numbers it.
-    intid: u32,
+    /// The interrupt this device sends, as the controller numbers it. A device that sends messages
+    /// of its own has no line.
+    intid: ?u32,
     /// Serve what the guest published and say whether the interrupt is now asserted.
     /// The interrupt is a level, so a device with nothing outstanding says false and
     /// the line is released.

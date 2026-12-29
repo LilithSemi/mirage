@@ -293,7 +293,8 @@ pub fn poll(
     for (services) |each| {
         const asserted = try each.poll(each.ctx, memory);
         const line = controller orelse continue;
-        if (asserted) line.raise(line.ctx, each.intid) else line.lower(line.ctx, each.intid);
+        const intid = each.intid orelse continue;
+        if (asserted) line.raise(line.ctx, intid) else line.lower(line.ctx, intid);
     }
 }
 // Where a guest's memory starts, for the run loop tests below. Placing and measuring a launch is the
