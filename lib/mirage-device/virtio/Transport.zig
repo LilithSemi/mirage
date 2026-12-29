@@ -53,6 +53,8 @@ driver_features: u64 = 0,
 /// looks. The device above clears a bit when it serves that queue.
 notified: u32 = 0,
 signal: ?Signal = null,
+/// Set by a reset, for a device that holds more than its queues. The device clears it.
+reset: bool = false,
 
 /// The queue the selector names, or nothing when the driver named one that does not exist. A driver
 /// is allowed to be wrong, so this is never an assertion.
@@ -104,6 +106,7 @@ pub fn setStatus(self: *Transport, value: u32) void {
     self.driver_features = 0;
     self.notified = 0;
     self.interrupt_status = 0;
+    self.reset = true;
 }
 
 /// The configuration space holds fields of several widths, so how wide the access is matters. A

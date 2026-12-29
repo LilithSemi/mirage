@@ -81,9 +81,10 @@ pub fn attach(self: *Pci, transport: *Transport, host: *PciHost, at: PciHost.Add
         .class = switch (id) {
             1 => 0x02,
             2 => 0x01,
+            16 => 0x03,
             else => 0xff,
         },
-        .subclass = 0,
+        .subclass = if (id == 16) 0x80 else 0,
         .revision = 1,
         .subsystem_vendor = 0x1af4,
         .subsystem_device = 0x40 + id,
