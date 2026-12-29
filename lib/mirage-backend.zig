@@ -35,6 +35,7 @@ pub const kvm = switch (builtin.os.tag) {
         // The interrupt controller is arm's. An x86 build keeps it out so nothing drags
         // in `mirage-arm64`.
         pub const Gic = if (builtin.cpu.arch == .aarch64) @import("mirage-backend/linux/kvm/Gic.zig") else void;
+        pub const Its = if (builtin.cpu.arch == .aarch64) @import("mirage-backend/linux/kvm/Its.zig") else void;
     },
     else => void,
 };
@@ -52,6 +53,7 @@ test {
         _ = kvm.Vcpu;
         _ = kvm.Machine;
         if (builtin.cpu.arch == .aarch64) _ = kvm.Gic;
+        if (builtin.cpu.arch == .aarch64) _ = kvm.Its;
         _ = kvm.sev_host;
         _ = kvm.sev_cert;
         _ = kvm.sev_session;

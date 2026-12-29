@@ -26,6 +26,7 @@ const nr = struct {
     const create_vm = 0x01;
     const create_irqchip = 0x60;
     const irq_line = 0x61;
+    const signal_msi = 0xa5;
     const create_pit2 = 0x77;
     const create_guest_memfd = 0xd4;
     const set_user_memory_region2 = 0x49;
@@ -89,6 +90,35 @@ pub fn setIrq(self: *Vm, irq: u32, level: bool) Error!void {
         comptime ioctl.request(.write, IrqLevel, nr.irq_line),
         @intFromPtr(&request),
     );
+}
+
+const Msi = extern struct {
+    address_lo: u32,
+    address_hi: u32,
+    data: u32,
+    flags: u32,
+    devid: u32,
+    pad: [12]u8 = @splat(0),
+};
+
+/// `KVM_MSI_VALID_DEVID`. The translation service needs to know who sent the message.
+const msi_valid_devid = 1;
+
+/// Deliver a message a device sent. Returns false where the guest has the interrupt blocked.
+pub fn signalMsi(self: *Vm, address: u64, data: u32, requester: u16) Error!bool {
+    const message: Msi = .{
+        .address_lo = @truncate(address),
+        .address_hi = @truncate(address >> 32),
+        .data = data,
+        .flags = msi_valid_devid,
+        .devid = requester,
+    };
+    const delivered = try ioctl.call(
+        self.fd,
+        comptime ioctl.request(.write, Msi, nr.signal_msi),
+        @intFromPtr(&message),
+    );
+    return delivered > 0;
 }
 
 pub const Error = error{

@@ -16,6 +16,9 @@ const dtree = @import("dtree");
 pub const gicd_base = 0x0800_0000;
 pub const gicd_size = 0x1_0000;
 pub const gicr_stride = 0x2_0000;
+/// Where the interrupt translation service sits, and its two 64K frames.
+pub const its_base = 0x0808_0000;
+pub const its_size = 0x2_0000;
 
 /// The redistributors sit above every other device rather than just above the distributor, which is
 /// where a machine with a handful of CPUs would put them. One per CPU at this stride is a window that
@@ -49,6 +52,7 @@ const clock_hz = 24_000_000;
 /// only be named by a phandle. Without this the timer finds no interrupt and gives
 /// up, and the guest runs with no clock at all.
 const gic_phandle = 2;
+const its_phandle = 3;
 
 /// The first cell of an `interrupts` entry. A PPI is private to one CPU, an SPI is
 /// shared, and the timer is always a PPI.
@@ -164,6 +168,9 @@ pub const Config = struct {
     /// Whether the machine has a pci host bridge. A tree that names one the VMM did not build
     /// sends firmware to enumerate a window that answers nothing.
     pci: bool = false,
+    /// Whether the machine has an interrupt translation service, which is what takes the messages
+    /// a pci function sends.
+    its: bool = false,
     /// Where the list of measurements is, if the guest is given one. It has to be inside memory the
     /// guest knows about, because Linux reads it through the map of ordinary memory.
     log: ?Range = null,
@@ -211,9 +218,9 @@ fn virtioNode(builder: anytype, name: []u8, at: u64, irq: u32) !void {
 /// four gigabytes, and both are mapped one to one: the address the guest writes into a base address
 /// register is the address the bridge answers at.
 ///
-/// There is no interrupt map. Every interrupt line on the card this was built for is tied off, and
-/// nothing here raises one, so a guest given a map would wait for an interrupt that never comes.
-fn pciNode(builder: anytype, name: []u8) !void {
+/// There is no interrupt map. No function here has an interrupt line, so a guest given a map would
+/// wait for an interrupt that never comes. A function that interrupts sends a message.
+fn pciNode(builder: anytype, name: []u8, its: bool) !void {
     try builder.beginNode(try std.fmt.bufPrint(name, "pcie@{x}", .{ecam_base}));
     // What Linux's generic host bridge driver binds to. A guest told any other name does not
     // enumerate the bus at all.
@@ -228,6 +235,8 @@ fn pciNode(builder: anytype, name: []u8) !void {
     try builder.propCells("bus-range", &.{ 0, 0 });
     try builder.propCells("ranges", &(windowRange(memory_space, pci_memory_base, pci_memory_size) ++
         windowRange(memory_space_64 | prefetchable, pci_memory64_base, pci_memory64_size)));
+    // Every requester id maps to the same device id.
+    if (its) try builder.propCells("msi-map", &.{ 0, its_phandle, 0, 0x1_0000 });
     try builder.endNode();
 }
 
@@ -350,6 +359,16 @@ pub fn build(gpa: std.mem.Allocator, config: Config) ![]u8 {
         },
     }
     try builder.propU32("phandle", gic_phandle);
+    if (config.its) {
+        try builder.propEmpty("ranges");
+        try builder.beginNode(try std.fmt.bufPrint(&name, "msi-controller@{x}", .{its_base}));
+        try builder.propString("compatible", "arm,gic-v3-its");
+        try builder.propEmpty("msi-controller");
+        try builder.propU32("#msi-cells", 1);
+        try builder.propCells("reg", &cells(its_base, its_size));
+        try builder.propU32("phandle", its_phandle);
+        try builder.endNode();
+    }
     try builder.endNode();
 
     try builder.beginNode(try std.fmt.bufPrint(&name, "pl011@{x}", .{config.uart_base}));
@@ -402,7 +421,7 @@ pub fn build(gpa: std.mem.Allocator, config: Config) ![]u8 {
         try builder.endNode();
     }
 
-    if (config.pci) try pciNode(&builder, &name);
+    if (config.pci) try pciNode(&builder, &name, config.its);
 
     try builder.beginNode("apb-pclk");
     try builder.propString("compatible", "fixed-clock");
@@ -824,6 +843,27 @@ test "no bridge is described unless the machine has one" {
     // Firmware enumerates whatever the tree names. A bridge named here with nothing behind it
     // sends it to read a window the bus does not carry.
     try testing.expectError(error.NotFound, tree.find(&.{ "", "pcie@30000000", "compatible" }));
+}
+
+test "a translation service is described and the bridge names it, only when asked" {
+    const gpa = testing.allocator();
+    var config = with_pci;
+    config.its = true;
+    const blob = try build(gpa, config);
+    defer gpa.free(blob);
+    const tree = try read(gpa, blob);
+    defer tree.deinit();
+
+    const service = &.{ "", "intc@8000000", "msi-controller@8080000", "compatible" };
+    try testing.expectEqualSlices(u8, "arm,gic-v3-its\x00", try tree.find(service));
+    _ = try tree.find(&.{ "", "pcie@30000000", "msi-map" });
+
+    const plain = try build(gpa, with_pci);
+    defer gpa.free(plain);
+    const without = try read(gpa, plain);
+    defer without.deinit();
+    try testing.expectError(error.NotFound, without.find(service));
+    try testing.expectError(error.NotFound, without.find(&.{ "", "pcie@30000000", "msi-map" }));
 }
 
 test "the bridge is described where the bus puts config space" {
