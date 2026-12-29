@@ -233,6 +233,21 @@ pub fn build(b: *std.Build) void {
 
     // The runner itself, for whichever hypervisor this system has. Which one that is, is decided
     // inside `src/main.zig` and nowhere else.
+    // The emulated cpu of a River machine. Hosted only, like the jit, because it takes the decoder.
+    const river: ?*std.Build.Module = if (has_os) made: {
+        const vulcan = b.dependency("vulcan", .{
+            .target = target,
+            .optimize = optimize,
+        });
+        break :made add.lib("mirage-river", &.{
+            .{ .name = "mirage-backend", .module = backend },
+            .{ .name = "mirage-device", .module = device },
+            .{ .name = "mirage-memory", .module = memory },
+            .{ .name = "mirage-riscv64", .module = riscv64 },
+            .{ .name = "vulcan-target", .module = vulcan.module("vulcan-target") },
+        });
+    } else null;
+
     // Whoever runs the words of a kernel. Compiling them for this cpu is a compiler's work, so
     // Vulcan does it, and this edge is why the models carry a seam instead of a decoder. Only a
     // hosted build takes it: a build with no operating system under it has no threads to run a
@@ -246,23 +261,10 @@ pub fn build(b: *std.Build) void {
         break :made add.lib("mirage-jit", &.{
             .{ .name = "mirage-device", .module = device },
             .{ .name = "mirage-memory", .module = memory },
+            .{ .name = "mirage-riscv64", .module = riscv64 },
+            .{ .name = "mirage-river", .module = river.? },
             .{ .name = "vulcan-ir", .module = vulcan.module("vulcan-ir") },
             .{ .name = "vulcan-opt", .module = vulcan.module("vulcan-opt") },
-            .{ .name = "vulcan-target", .module = vulcan.module("vulcan-target") },
-        });
-    } else null;
-
-    // The emulated cpu of a River machine. Hosted only, like the jit, because it takes the decoder.
-    const river: ?*std.Build.Module = if (has_os) made: {
-        const vulcan = b.dependency("vulcan", .{
-            .target = target,
-            .optimize = optimize,
-        });
-        break :made add.lib("mirage-river", &.{
-            .{ .name = "mirage-backend", .module = backend },
-            .{ .name = "mirage-device", .module = device },
-            .{ .name = "mirage-memory", .module = memory },
-            .{ .name = "mirage-riscv64", .module = riscv64 },
             .{ .name = "vulcan-target", .module = vulcan.module("vulcan-target") },
         });
     } else null;
@@ -326,6 +328,7 @@ pub fn build(b: *std.Build) void {
                     .{ .name = "mirage-device", .module = device },
                     .{ .name = "mirage-riscv64", .module = riscv64 },
                     .{ .name = "mirage-river", .module = river.? },
+                    .{ .name = "mirage-jit", .module = jit.? },
                     .{ .name = "mirage-memory", .module = memory },
                     .{ .name = "river-options", .module = river_options.createModule() },
                 },

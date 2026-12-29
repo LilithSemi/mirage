@@ -12,6 +12,7 @@ const Backend = @import("mirage-backend").Backend;
 
 const Clock = @import("Clock.zig");
 const Hart = @import("Hart.zig");
+const execute = @import("execute.zig");
 
 const csr = riscv64.csr;
 const platform = riscv64.platform;
@@ -35,6 +36,19 @@ clint: ?*device.Clint = null,
 /// reached through `setInterrupt`, because that carries one line and the board drives two.
 plic: ?*device.Plic = null,
 added: bool = false,
+/// Who runs compiled code, where somebody does. The interpreter takes the rest.
+engine: ?Engine = null,
+
+pub const Engine = struct {
+    ctx: *anyopaque,
+    /// Run compiled code at the hart's pc. No interrupt is pending when this is called. `quiet`
+    /// is a cycle count no timer falls due before, and `most` is the instructions left in the
+    /// quantum.
+    run: *const fn (ctx: *anyopaque, hart: *Hart, quiet: u64, most: u32) Ran,
+
+    /// The instructions spent, at least one, and whether the last was a `wfi`.
+    pub const Ran = struct { spent: u32, idle: bool = false };
+};
 
 const msi_mti = csr.bit(.machine_software) | csr.bit(.machine_timer);
 const external = csr.bit(.machine_external) | csr.bit(.supervisor_external);
@@ -103,19 +117,38 @@ fn run(ctx: *anyopaque, vcpu: Backend.VcpuId) Backend.Error!Backend.Exit {
     try self.check(vcpu);
 
     var left = self.quantum;
-    while (left > 0) : (left -= 1) {
+    while (left > 0) {
         self.poll();
-        switch (self.hart.step()) {
-            .idle => if (self.nextDue()) |when| {
-                // Time passes while a hart waits, and no instruction carries it. Without this a
-                // guest waiting on a timer spends an exit for every fourteen cycles, and a
-                // timeout the firmware sets for ninety seconds is never reached.
-                self.hart.cycles = when;
-            } else return .wfi,
-            .ran, .trapped, .interrupted => {},
+        const ran: Engine.Ran = if (self.engine) |engine|
+            if (execute.interrupted(&self.hart) != null)
+                .{ .spent = 1 }
+            else
+                engine.run(engine.ctx, &self.hart, self.quiet(), left)
+        else
+            .{ .spent = 1, .idle = self.hart.step() == .idle };
+        left -= ran.spent;
+        if (ran.idle) {
+            // Time passes while a hart waits, and no instruction carries it. Without this a guest
+            // waiting on a timer spends an exit for every fourteen cycles, and a timeout the
+            // firmware sets for ninety seconds is never reached.
+            self.hart.cycles = self.nextDue() orelse return .wfi;
         }
     }
     return .interrupted;
+}
+
+/// The cycle count of the next timer that has not fallen due yet.
+fn quiet(self: *const River) u64 {
+    const now = self.hart.now();
+    var soonest: u64 = std.math.maxInt(u64);
+    if (self.clint) |clint| {
+        const at: ?u64 = clint.deadline(0);
+        if (at) |when| if (when > now) {
+            soonest = when;
+        };
+    }
+    if (self.hart.stimecmp > now) soonest = @min(soonest, self.hart.stimecmp);
+    return soonest;
 }
 
 /// The soonest time a timer will wake this hart, if one will. An interrupt that is already

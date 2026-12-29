@@ -5,7 +5,9 @@
 //! fills it lives here. Vulcan does the compiling.
 
 pub const Glacier = @import("mirage-jit/Glacier.zig");
+pub const River = @import("mirage-jit/River.zig");
 
 test {
     _ = Glacier;
+    _ = River;
 }

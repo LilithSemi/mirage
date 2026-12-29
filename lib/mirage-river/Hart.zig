@@ -74,7 +74,7 @@ const delegable = 0xb3ff;
 const satp_bare = 0;
 const satp_sv39 = 8;
 
-const Access = enum { fetch, load, store };
+pub const Access = enum { fetch, load, store };
 
 /// The bits of a page table entry, and the fields of an Sv39 address.
 pub const pte = struct {
@@ -462,7 +462,7 @@ fn effective(self: *const Hart, access: Access) Privilege {
 
 /// Turn a virtual address into a physical one with the Sv39 walk. River sets the accessed and
 /// dirty bits in hardware, so the walk writes an entry back when it changes one.
-fn translate(self: *Hart, addr: u64, access: Access) Trapped!u64 {
+pub fn translate(self: *Hart, addr: u64, access: Access) Trapped!u64 {
     const level = self.effective(access);
     if (level == .machine or self.satp >> 60 != satp_sv39) return addr;
 

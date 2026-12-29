@@ -31,22 +31,32 @@ pub const Stepped = union(enum) {
 /// Run one instruction, or take a pending interrupt in its place. A fault is taken here, because
 /// the trap is how the guest sees it.
 pub fn step(hart: *Hart) Stepped {
-    if (hart.interrupt()) |which| {
-        hart.cycles +%= Clock.cycles.simple;
-        hart.trapInterrupt(which);
-        return .{ .interrupted = which };
-    }
+    if (interrupted(hart)) |taken| return taken;
     const fetched = hart.fetch() catch return take(hart);
+    return apply(hart, fetched) catch take(hart);
+}
+
+/// Take a pending interrupt, where there is one.
+pub fn interrupted(hart: *Hart) ?Stepped {
+    const which = hart.interrupt() orelse return null;
+    hart.cycles +%= Clock.cycles.simple;
+    hart.trapInterrupt(which);
+    return .{ .interrupted = which };
+}
+
+/// Run one fetched instruction. A fault is left in the hart for the caller to take.
+pub fn apply(hart: *Hart, fetched: Hart.Fetched) Hart.Trapped!Stepped {
     const instret = hart.instret;
     const cycles = hart.cycles;
-    const outcome = run(hart, fetched) catch return take(hart);
+    const outcome = try run(hart, fetched);
     // An instruction that wrote a counter keeps what it wrote.
     if (hart.instret == instret) hart.instret +%= 1;
     if (hart.cycles == cycles) hart.cycles +%= Clock.cost(fetched.decoded.op);
     return outcome;
 }
 
-fn take(hart: *Hart) Stepped {
+/// Take the trap for the hart's recorded fault, as a faulting instruction does.
+pub fn take(hart: *Hart) Stepped {
     hart.cycles +%= Clock.cycles.simple;
     const fault = hart.fault;
     hart.trap(fault);

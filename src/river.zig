@@ -6,6 +6,7 @@ const core = @import("mirage-core");
 const device = @import("mirage-device");
 const riscv64 = @import("mirage-riscv64");
 const river = @import("mirage-river");
+const Jit = @import("mirage-jit").River;
 const GuestMemory = @import("mirage-memory").GuestMemory;
 const Options = @import("Options.zig");
 
@@ -62,6 +63,8 @@ clock: river.Clock,
 regions: [1]GuestMemory.Region,
 memory: GuestMemory,
 services: [2]device.Service,
+windows: [4]Jit.Window,
+jit: Jit,
 
 const max_devices = 8;
 
@@ -163,11 +166,26 @@ pub fn create(gpa: std.mem.Allocator, soc: platform.Soc, board: platform.Board, 
     const uart_entry = platform.find(soc, "uart-16550").?;
     const sdhci_entry = platform.find(soc, "sdhci").?;
     self.services = .{ self.uart.service(uart_entry.irq), self.sdio.service(sdhci_entry.irq) };
+    self.windows = .{
+        .{ .base = platform.ram_base, .bytes = ram },
+        .{ .base = platform.find(soc, "sram").?.base, .bytes = sram_bytes },
+        .{ .base = flash_entry.base, .bytes = flash_bytes, .writable = false },
+        .{ .base = platform.find(soc, "maskrom").?.base, .bytes = rom_bytes, .writable = false },
+    };
+    self.jit = .{ .allocator = gpa, .windows = &self.windows };
+    self.cpu.engine = self.jit.engine();
 
     return self;
 }
 
+/// Run the guest one instruction at a time from here on. A test holds the compiled blocks to
+/// what this does.
+pub fn interpret(self: *Machine) void {
+    self.cpu.engine = null;
+}
+
 pub fn destroy(self: *Machine) void {
+    self.jit.deinit();
     const gpa = self.gpa;
     gpa.free(self.ram);
     gpa.free(self.flash_bytes);
@@ -748,3 +766,52 @@ const Console = struct {
         return into[0..got];
     }
 };
+
+test "weir boots the same with compiled blocks as with the interpreter alone" {
+    const path = @import("river-options").flash;
+    if (path.len == 0) return error.SkipZigTest;
+
+    const image = try std.Io.Dir.cwd().readFileAlloc(testing.io, path, testing.allocator, file_limit);
+    defer testing.allocator.free(image);
+
+    var sinks: [2]std.Io.Writer.Allocating = .{ .init(testing.allocator), .init(testing.allocator) };
+    defer for (&sinks) |*sink| sink.deinit();
+    var machines: [2]*Machine = undefined;
+    var made: usize = 0;
+    defer for (machines[0..made]) |machine| machine.destroy();
+    for (&machines, &sinks) |*machine, *sink| {
+        machine.* = try Machine.create(testing.allocator, .delta_v1, .ulx3s, .{ .image = image }, &sink.writer);
+        made += 1;
+        machine.*.uart.watch = "Weir Shell";
+    }
+    machines[0].interpret();
+
+    var spent: [2]i96 = @splat(0);
+    // One quantum at a time on each, so a difference is named where it first appears.
+    var turn: u64 = 0;
+    while (!machines[0].uart.said) : (turn += 1) {
+        for (machines, &spent) |machine, *time| {
+            const began = std.Io.Clock.awake.now(testing.io).nanoseconds;
+            _ = machine.go(machine.cpu.quantum, null) catch |err| try testing.expectEqual(error.ExitsExhausted, err);
+            time.* += std.Io.Clock.awake.now(testing.io).nanoseconds - began;
+        }
+        const want = &machines[0].cpu.hart;
+        const got = &machines[1].cpu.hart;
+        errdefer std.debug.print("quantum {d}: pc {x} against {x}, instret {d} against {d}\n", .{ turn, want.pc, got.pc, want.instret, got.instret });
+        try testing.expectEqual(want.pc, got.pc);
+        try testing.expectEqualSlices(u64, &want.x, &got.x);
+        try testing.expectEqual(want.instret, got.instret);
+        try testing.expectEqual(want.cycles, got.cycles);
+        try testing.expectEqual(want.privilege, got.privilege);
+        try testing.expectEqual(want.mcause, got.mcause);
+    }
+
+    try testing.expectEqualStrings(sinks[0].written(), sinks[1].written());
+    try testing.expectEqualSlices(u8, machines[0].ram, machines[1].ram);
+    try testing.expectEqual(@as(u64, 0), machines[1].jit.failed);
+    std.debug.print("interpreted {d} ms, compiled {d} ms, {d} blocks, {d} runs, {d} instructions\n", .{
+        @divTrunc(spent[0], std.time.ns_per_ms), @divTrunc(spent[1], std.time.ns_per_ms),
+        machines[1].jit.compiled,                machines[1].jit.ran,
+        machines[1].cpu.hart.instret,
+    });
+}
