@@ -836,11 +836,11 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []cons
     defer gpa.free(scratch);
     // The workgroup memory the board carries, where it carries any. Every warp of the core
     // reaches the same bytes, so there is one of these and not one for each warp.
-    const shared = try gpa.alignedAlloc(u8, .fromByteUnits(4), if (wanted != null) shape.sharedBytes() else 0);
-    defer gpa.free(shared);
+    const workgroup = try gpa.alignedAlloc(u8, .fromByteUnits(4), if (wanted != null) shape.sharedBytes() else 0);
+    defer gpa.free(workgroup);
     @memset(program, 0);
     @memset(scratch, 0);
-    @memset(shared, 0);
+    @memset(workgroup, 0);
 
     // Whoever runs the words of a kernel, where the card has a core to run them. Declared before
     // the card, so the warps are stopped before the code they are inside goes away.
@@ -849,7 +849,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []cons
         .fabric_at = shape.window.at,
         .scratch = scratch,
         .scratch_at = shape.scratchAt(),
-        .shared = shared,
+        .shared = workgroup,
         .shared_at = if (shape.shared) |each| each.at else 0,
         .warps = shape.core.?.warps,
         .lanes = shape.core.?.lanes,
@@ -890,7 +890,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []cons
         .scratch = scratch,
         .engine = if (runner) |*each| each.engine(io) else null,
         .room = if (runner) |each| each.room else &.{},
-        .shared = shared,
+        .shared = workgroup,
         .rom = option_rom,
     });
     // A core runs its warps on threads of their own, so the card has to be stopped before the
