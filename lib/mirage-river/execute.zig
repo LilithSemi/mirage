@@ -15,7 +15,6 @@ const Hart = @import("Hart.zig");
 
 const Bus = device.Bus;
 const csr = riscv64.csr;
-const platform = riscv64.platform;
 
 pub const Stepped = union(enum) {
     /// The instruction retired and `pc` has moved.
@@ -765,7 +764,7 @@ test "the arith program runs to its wfi and stores what the machine computes" {
     var rig: Rig = .{};
     rig.init();
     const hart = &rig.hart;
-    const base = platform.ram_base;
+    const base = Hart.Rig.base;
     load(&rig, &arith);
     // The program sets s0 to the start of RAM itself and writes its results over code it has
     // already run.
@@ -794,7 +793,7 @@ test "the operations program gives each operation the value the specification gi
     var rig: Rig = .{};
     rig.init();
     const hart = &rig.hart;
-    const base = platform.ram_base;
+    const base = Hart.Rig.base;
     const results = base + 0x1000;
     load(&rig, &ops);
     hart.set(8, results);
@@ -900,7 +899,7 @@ test "the operations program gives each operation the value the specification gi
 
 fn stepOne(rig: *Rig, index: usize) Stepped {
     const hart = &rig.hart;
-    hart.pc = platform.ram_base + 4 * index;
+    hart.pc = Hart.Rig.base + 4 * index;
     return step(hart);
 }
 
@@ -908,7 +907,7 @@ test "a fault is taken with the faulting pc and leaves the register and the coun
     var rig: Rig = .{};
     rig.init();
     const hart = &rig.hart;
-    const base = platform.ram_base;
+    const base = Hart.Rig.base;
     load(&rig, &singles);
     hart.set(8, base + 0x1000);
     hart.set(5, 77);
@@ -931,7 +930,7 @@ test "a floating point operation and an unknown word trap with the word" {
     var rig: Rig = .{};
     rig.init();
     const hart = &rig.hart;
-    const base = platform.ram_base;
+    const base = Hart.Rig.base;
     load(&rig, &singles);
     hart.set(8, base + 0x1000);
 
@@ -956,7 +955,7 @@ test "a write to x0 is dropped and a retired instruction counts" {
 
     try testing.expectEqual(@as(Stepped, .ran), stepOne(&rig, 6));
     try testing.expectEqual(@as(u64, 0), hart.get(0));
-    try testing.expectEqual(@as(u64, platform.ram_base + 28), hart.pc);
+    try testing.expectEqual(@as(u64, Hart.Rig.base + 28), hart.pc);
     try testing.expectEqual(@as(u64, 1), hart.instret);
 }
 
@@ -964,7 +963,7 @@ test "a jump to a two byte boundary does not trap and jalr clears bit 0 of its t
     var rig: Rig = .{};
     rig.init();
     const hart = &rig.hart;
-    const base = platform.ram_base;
+    const base = Hart.Rig.base;
     load(&rig, &singles);
     hart.set(8, base + 0x1000);
 
@@ -981,7 +980,7 @@ test "a compressed instruction moves pc by two" {
     var rig: Rig = .{};
     rig.init();
     const hart = &rig.hart;
-    const base = platform.ram_base;
+    const base = Hart.Rig.base;
     load(&rig, &singles);
 
     hart.pc = base + 40;
@@ -1052,16 +1051,16 @@ const at = struct {
 };
 
 fn loadWords(rig: *Rig, words: []const u32) void {
-    for (words, 0..) |word, index| rig.bus.write(platform.ram_base + 4 * index, .word, word);
+    for (words, 0..) |word, index| rig.bus.write(Hart.Rig.base + 4 * index, .word, word);
 }
 
-const data = platform.ram_base + 0x1000;
+const data = Hart.Rig.base + 0x1000;
 
 fn rigWith(rig: *Rig) *Hart {
     rig.init();
     loadWords(rig, &sys);
     rig.hart.set(8, data);
-    rig.hart.mtvec = platform.ram_base + 0x800;
+    rig.hart.mtvec = Hart.Rig.base + 0x800;
     return &rig.hart;
 }
 
@@ -1211,7 +1210,7 @@ test "fence, fence.i and sfence.vma retire and change nothing else" {
 
     for ([_]usize{ at.fence, at.fence_i, at.sfence_vma }, 1..) |index, count| {
         try testing.expectEqual(@as(Stepped, .ran), stepOne(&rig, index));
-        try testing.expectEqual(@as(u64, platform.ram_base + 4 * index + 4), hart.pc);
+        try testing.expectEqual(@as(u64, Hart.Rig.base + 4 * index + 4), hart.pc);
         try testing.expectEqual(@as(u64, count), hart.instret);
     }
     try testing.expectEqualSlices(u64, &before, &hart.x);
@@ -1230,7 +1229,7 @@ test "ecall traps with the cause of the privilege it came from" {
 
         try testing.expectEqual(Stepped{ .trapped = case.cause }, stepOne(&rig, at.ecall));
         try testing.expectEqual(case.number, hart.mcause);
-        try testing.expectEqual(@as(u64, platform.ram_base + 4 * at.ecall), hart.mepc);
+        try testing.expectEqual(@as(u64, Hart.Rig.base + 4 * at.ecall), hart.mepc);
         try testing.expectEqual(@as(u64, 0), hart.mtval);
     }
 }
@@ -1241,21 +1240,21 @@ test "ebreak traps as a breakpoint at its own address" {
 
     try testing.expectEqual(Stepped{ .trapped = .breakpoint }, stepOne(&rig, at.ebreak));
     try testing.expectEqual(@as(u64, 3), hart.mcause);
-    try testing.expectEqual(@as(u64, platform.ram_base + 4 * at.ebreak), hart.mtval);
+    try testing.expectEqual(@as(u64, Hart.Rig.base + 4 * at.ebreak), hart.mtval);
 }
 
 test "mret restores the privilege and the enable and jumps to mepc" {
     var rig: Rig = .{};
     const hart = rigWith(&rig);
     const status = Hart.status;
-    hart.mepc = platform.ram_base + 0x240;
+    hart.mepc = Hart.Rig.base + 0x240;
     // The previous privilege is supervisor, the previous enable is clear and mprv is set.
     hart.mstatus = (1 << status.mpp_shift) | status.mprv;
 
     try testing.expectEqual(@as(Stepped, .ran), stepOne(&rig, at.mret));
 
     try testing.expectEqual(Hart.Privilege.supervisor, hart.privilege);
-    try testing.expectEqual(@as(u64, platform.ram_base + 0x240), hart.pc);
+    try testing.expectEqual(@as(u64, Hart.Rig.base + 0x240), hart.pc);
     try std.testing.expect(hart.mstatus & status.mie == 0);
     try std.testing.expect(hart.mstatus & status.mpie != 0);
     try testing.expectEqual(@as(u64, 0), hart.mstatus & status.mpp);
@@ -1275,12 +1274,12 @@ test "sret restores the privilege and the enable and jumps to sepc" {
     const hart = rigWith(&rig);
     const status = Hart.status;
     hart.privilege = .supervisor;
-    hart.sepc = platform.ram_base + 0x300;
+    hart.sepc = Hart.Rig.base + 0x300;
     hart.mstatus = status.spie | status.spp;
 
     try testing.expectEqual(@as(Stepped, .ran), stepOne(&rig, at.sret));
     try testing.expectEqual(Hart.Privilege.supervisor, hart.privilege);
-    try testing.expectEqual(@as(u64, platform.ram_base + 0x300), hart.pc);
+    try testing.expectEqual(@as(u64, Hart.Rig.base + 0x300), hart.pc);
     try std.testing.expect(hart.mstatus & status.sie != 0);
     try std.testing.expect(hart.mstatus & status.spie != 0);
     try std.testing.expect(hart.mstatus & status.spp == 0);
@@ -1314,7 +1313,7 @@ test "wfi returns idle with pc past it and counts as retired" {
     const hart = rigWith(&rig);
 
     try testing.expectEqual(@as(Stepped, .idle), stepOne(&rig, at.wfi));
-    try testing.expectEqual(@as(u64, platform.ram_base + 4 * at.wfi + 4), hart.pc);
+    try testing.expectEqual(@as(u64, Hart.Rig.base + 4 * at.wfi + 4), hart.pc);
     try testing.expectEqual(@as(u64, 1), hart.instret);
 }
 
@@ -1613,7 +1612,7 @@ fn fpRig(rig: *Rig) *Hart {
     rig.init();
     loadWords(rig, &fp_words);
     rig.hart.set(8, data);
-    rig.hart.mtvec = platform.ram_base + 0x800;
+    rig.hart.mtvec = Hart.Rig.base + 0x800;
     return &rig.hart;
 }
 
@@ -1624,7 +1623,7 @@ test "the float program gives each operation the value the specification gives" 
     var rig: Rig = .{};
     rig.init();
     const hart = &rig.hart;
-    const base = platform.ram_base;
+    const base = Hart.Rig.base;
     const results = base + 0x1000;
     load(&rig, &fpset);
     const wfi_at = base + fpset.len - 4;
@@ -1795,7 +1794,7 @@ test "every float instruction is illegal while FS is clear, and a CSR access to 
         hart.mstatus = 0;
         try testing.expectEqual(Stepped{ .trapped = .illegal_instruction }, stepOne(&rig, index));
         try testing.expectEqual(@as(u64, fp_words[index]), hart.mtval);
-        try testing.expectEqual(@as(u64, platform.ram_base + 4 * index), hart.mepc);
+        try testing.expectEqual(@as(u64, Hart.Rig.base + 4 * index), hart.mepc);
     }
     try testing.expectEqual(@as(u64, 0), hart.instret);
     try testing.expectEqual(@as(u8, 0), hart.fcsr);
@@ -2011,7 +2010,7 @@ test "run executes every float operation the decoder names and writes the file t
             const d: decode.Decoded = .{ .op = op, .len = 4, .rd = 5, .rs1 = 1, .rs2 = 2, .rs3 = 3, .rm = 7 };
             hart.mstatus = fs_initial;
             hart.fcsr = 0;
-            hart.pc = platform.ram_base;
+            hart.pc = Hart.Rig.base;
             hart.f = @splat(0x3ff0_0000_0000_0000);
             hart.f[5] = f_mark;
             hart.x[1] = data;

@@ -10,23 +10,19 @@ const Jit = @import("mirage-jit").River;
 const GuestMemory = @import("mirage-memory").GuestMemory;
 const Options = @import("Options.zig");
 
-const platform = riscv64.platform;
+const Board = riscv64.Board;
 const Bus = device.Bus;
 
 const Machine = @This();
-
-/// The context whose line the shared run loop drives. The cpu reads both contexts for itself,
-/// because the board drives one line for each privilege and that interface carries one.
-const machine_context = platform.machine_context;
 
 /// What the board is given. A flash file that is missing leaves that part of the flash erased, and
 /// no card leaves the slot empty.
 pub const Media = struct {
     /// Fills the whole flash, which is how a board is programmed.
     image: ?[]const u8 = null,
-    /// Goes at `platform.fsbl_offset`.
+    /// Goes at the `river-fsbl` partition.
     fsbl: ?[]const u8 = null,
-    /// Goes at `platform.firmware_offset`.
+    /// Goes at the `river-firmware` partition.
     firmware: ?[]const u8 = null,
     /// The raw card in the reader. The board pads it with zeros to a whole number of 512 KiB.
     card: ?[]const u8 = null,
@@ -37,11 +33,13 @@ pub const Error = error{
     FsblTooLong,
     FirmwareTooLong,
     FsblOverlapsFirmware,
+    NoFirmwarePartition,
+    NoCardReader,
     OutOfMemory,
-};
+} || Board.Error;
 
-soc: platform.Soc,
-board: platform.Board,
+/// What the device tree says this board is.
+layout: Board,
 gpa: std.mem.Allocator,
 ram: []u8,
 flash_bytes: []u8,
@@ -56,17 +54,17 @@ clint: device.Clint,
 plic: device.Plic,
 uart: device.Uart16550,
 sdio: device.Sdio,
-devices: [max_devices]Bus.Device,
+devices: [Board.max_entries + 1]Bus.Device,
 bus: Bus,
 cpu: river.River,
 clock: river.Clock,
 regions: [1]GuestMemory.Region,
 memory: GuestMemory,
 services: [2]device.Service,
+service_count: usize,
 windows: [4]Jit.Window,
+window_count: usize,
 jit: Jit,
-
-const max_devices = 8;
 
 /// The card reader counts a card in units of 1024 blocks, so a card image is padded to that.
 const card_block = 512;
@@ -74,24 +72,27 @@ const card_unit = 1024 * card_block;
 
 /// The machine is built in place on the heap, because the clock holds the address of the hart and
 /// the hart holds the address of the bus. Neither may move afterwards.
-pub fn create(gpa: std.mem.Allocator, soc: platform.Soc, board: platform.Board, media: Media, sink: *std.Io.Writer) Error!*Machine {
-    const flash_entry = platform.find(soc, "spi-nor").?;
-    try fitFlash(media, flash_entry.len);
+pub fn create(gpa: std.mem.Allocator, blob: []const u8, media: Media, sink: *std.Io.Writer) Error!*Machine {
+    const layout = try Board.parse(blob);
+    const flash_window = layout.find(.flash).?.window;
+    const sdhci_entry = layout.find(.sdhci);
+    if (media.card != null and sdhci_entry == null) return error.NoCardReader;
+    try fitFlash(media, &layout);
 
     const self = try gpa.create(Machine);
     errdefer gpa.destroy(self);
 
-    const ram = try gpa.alloc(u8, platform.ramBytes(board));
+    const ram = try gpa.alloc(u8, layout.ram.len);
     errdefer gpa.free(ram);
     @memset(ram, 0);
-    const flash_bytes = try gpa.alloc(u8, flash_entry.len);
+    const flash_bytes = try gpa.alloc(u8, flash_window.len);
     errdefer gpa.free(flash_bytes);
     // Flash nobody wrote reads as erased.
     @memset(flash_bytes, 0xff);
-    const rom_bytes = try gpa.alloc(u8, platform.find(soc, "maskrom").?.len);
+    const rom_bytes = try gpa.alloc(u8, if (layout.find(.maskrom)) |one| one.window.len else 0);
     errdefer gpa.free(rom_bytes);
     @memset(rom_bytes, 0);
-    const sram_bytes = try gpa.alloc(u8, platform.find(soc, "sram").?.len);
+    const sram_bytes = try gpa.alloc(u8, if (layout.find(.sram)) |one| one.window.len else 0);
     errdefer gpa.free(sram_bytes);
     @memset(sram_bytes, 0);
     const card_len = if (media.card) |bytes| std.mem.alignForward(usize, bytes.len, card_unit) else 0;
@@ -101,11 +102,10 @@ pub fn create(gpa: std.mem.Allocator, soc: platform.Soc, board: platform.Board, 
 
     if (media.card) |bytes| @memcpy(card_bytes[0..bytes.len], bytes);
     if (media.image) |bytes| @memcpy(flash_bytes[0..bytes.len], bytes);
-    if (media.fsbl) |bytes| @memcpy(flash_bytes[platform.fsbl_offset..][0..bytes.len], bytes);
-    if (media.firmware) |bytes| @memcpy(flash_bytes[platform.firmware_offset..][0..bytes.len], bytes);
+    if (media.fsbl) |bytes| @memcpy(flash_bytes[layout.fsbl_offset..][0..bytes.len], bytes);
+    if (media.firmware) |bytes| @memcpy(flash_bytes[layout.firmware_offset.?..][0..bytes.len], bytes);
 
-    self.soc = soc;
-    self.board = board;
+    self.layout = layout;
     self.gpa = gpa;
     self.ram = ram;
     self.flash_bytes = flash_bytes;
@@ -116,14 +116,13 @@ pub fn create(gpa: std.mem.Allocator, soc: platform.Soc, board: platform.Board, 
     self.sram = .{ .bytes = sram_bytes, .writable = true };
     self.ram_store = .{ .bytes = ram, .writable = true };
     self.flash = .{ .store = flash_bytes };
-    self.plic = .{ .sources = platform.plic_sources, .contexts = 2 };
-    self.uart = .{ .sink = sink, .shift = platform.uart_shift };
+    self.plic = .{ .sources = layout.plic_sources, .contexts = 2 };
+    self.uart = .{ .sink = sink, .shift = if (layout.find(.uart)) |one| one.shift else 0 };
     self.sdio = .{ .blocks = card_bytes.len / card_block, .image = card_bytes, .memory = &self.memory };
-    std.debug.assert(platform.find(soc, "sdhci").?.len == device.Sdio.len);
 
     // The order matters: the clock reads the hart, the clint reads the clock, and the hart reads the
     // time from the same clock.
-    self.cpu = .{ .hart = .{ .bus = &self.bus, .pc = flash_entry.base + platform.fsbl_offset } };
+    self.cpu = .{ .hart = .{ .bus = &self.bus, .pc = flash_window.base + layout.fsbl_offset } };
     self.clock = .{ .hart = &self.cpu.hart };
     const ticks = self.clock.ticks();
     self.cpu.hart.ticks = ticks;
@@ -131,51 +130,63 @@ pub fn create(gpa: std.mem.Allocator, soc: platform.Soc, board: platform.Board, 
     self.cpu.clint = &self.clint;
     self.cpu.plic = &self.plic;
 
+    self.service_count = 0;
+    self.window_count = 0;
+    self.addWindow(.{ .base = layout.ram.base, .bytes = ram });
     var count: usize = 0;
-    for (platform.devices(soc)) |entry| {
-        const one: Bus.Device = if (std.mem.eql(u8, entry.name, "maskrom"))
-            self.rom.device(entry.base)
-        else if (std.mem.eql(u8, entry.name, "sram"))
-            self.sram.device(entry.base)
-        else if (std.mem.eql(u8, entry.name, "clint"))
-            self.clint.device(entry.base)
-        else if (std.mem.eql(u8, entry.name, "plic"))
-            self.plic.device(entry.base)
-        else if (std.mem.eql(u8, entry.name, "uart-16550")) wide: {
-            var port = self.uart.device(entry.base);
-            // The window the board gives is wider than the registers the port answers, and the port
-            // ignores the rest.
-            port.len = entry.len;
-            break :wide port;
-        } else if (std.mem.eql(u8, entry.name, "sdhci"))
-            self.sdio.device(entry.base)
-        else if (std.mem.eql(u8, entry.name, "spi-nor"))
-            self.flash.device(entry.base, entry.len)
-        else
-            continue;
-        self.devices[count] = one;
+    for (layout.entries[0..layout.count]) |entry| {
+        const base = entry.window.base;
+        self.devices[count] = switch (entry.kind) {
+            .maskrom => rom: {
+                self.addWindow(.{ .base = base, .bytes = rom_bytes, .writable = false });
+                break :rom self.rom.device(base);
+            },
+            .sram => sram: {
+                self.addWindow(.{ .base = base, .bytes = sram_bytes });
+                break :sram self.sram.device(base);
+            },
+            .flash => flash: {
+                self.addWindow(.{ .base = base, .bytes = flash_bytes, .writable = false });
+                break :flash self.flash.device(base, entry.window.len);
+            },
+            .clint => self.clint.device(base),
+            .plic => self.plic.device(base),
+            .uart => wide: {
+                self.addService(self.uart.service(entry.irq));
+                var port = self.uart.device(base);
+                // The window the board gives is wider than the registers the port answers, and the
+                // port ignores the rest.
+                port.len = entry.window.len;
+                break :wide port;
+            },
+            .sdhci => sdhci: {
+                self.addService(self.sdio.service(entry.irq));
+                break :sdhci self.sdio.device(base);
+            },
+        };
         count += 1;
     }
-    self.devices[count] = self.ram_store.device(platform.ram_base);
+    self.devices[count] = self.ram_store.device(layout.ram.base);
     count += 1;
     self.bus = .{ .devices = self.devices[0..count] };
 
-    self.regions = .{.{ .gpa = platform.ram_base, .len = ram.len, .backing = .{ .shared = ram } }};
+    self.regions = .{.{ .gpa = layout.ram.base, .len = ram.len, .backing = .{ .shared = ram } }};
     self.memory = .{ .regions = &self.regions };
 
-    const uart_entry = platform.find(soc, "uart-16550").?;
-    const sdhci_entry = platform.find(soc, "sdhci").?;
-    self.services = .{ self.uart.service(uart_entry.irq), self.sdio.service(sdhci_entry.irq) };
-    self.windows = .{
-        .{ .base = platform.ram_base, .bytes = ram },
-        .{ .base = platform.find(soc, "sram").?.base, .bytes = sram_bytes },
-        .{ .base = flash_entry.base, .bytes = flash_bytes, .writable = false },
-        .{ .base = platform.find(soc, "maskrom").?.base, .bytes = rom_bytes, .writable = false },
-    };
-    self.jit = .{ .allocator = gpa, .windows = &self.windows };
+    self.jit = .{ .allocator = gpa, .windows = self.windows[0..self.window_count] };
     self.cpu.engine = self.jit.engine();
 
     return self;
+}
+
+fn addWindow(self: *Machine, window: Jit.Window) void {
+    self.windows[self.window_count] = window;
+    self.window_count += 1;
+}
+
+fn addService(self: *Machine, service: device.Service) void {
+    self.services[self.service_count] = service;
+    self.service_count += 1;
 }
 
 /// Run the guest one instruction at a time from here on. A test holds the compiled blocks to
@@ -196,15 +207,21 @@ pub fn destroy(self: *Machine) void {
 }
 
 /// Say before the guest starts whether the files fit, rather than cut one short.
-fn fitFlash(flash: Media, window: u64) Error!void {
+fn fitFlash(flash: Media, layout: *const Board) Error!void {
+    const window = layout.find(.flash).?.window.len;
     if (flash.image) |bytes| if (bytes.len > window) return error.ImageTooLong;
+    if (flash.firmware) |bytes| {
+        const at = layout.firmware_offset orelse return error.NoFirmwarePartition;
+        if (bytes.len > window - at) return error.FirmwareTooLong;
+    }
     if (flash.fsbl) |bytes| {
-        if (platform.fsbl_offset + bytes.len > window) return error.FsblTooLong;
-        if (flash.firmware != null and platform.fsbl_offset + bytes.len > platform.firmware_offset) {
+        if (bytes.len > window - layout.fsbl_offset) return error.FsblTooLong;
+        if (flash.firmware != null and layout.firmware_offset.? > layout.fsbl_offset and
+            bytes.len > layout.firmware_offset.? - layout.fsbl_offset)
+        {
             return error.FsblOverlapsFirmware;
         }
     }
-    if (flash.firmware) |bytes| if (platform.firmware_offset + bytes.len > window) return error.FirmwareTooLong;
 }
 
 fn plicOf(ctx: *anyopaque) *device.Plic {
@@ -213,7 +230,7 @@ fn plicOf(ctx: *anyopaque) *device.Plic {
 
 fn signalled(ctx: *anyopaque, cpu: u32) bool {
     _ = cpu;
-    return plicOf(ctx).signalled(machine_context);
+    return plicOf(ctx).signalled(river.River.machine_context);
 }
 
 fn raise(ctx: *anyopaque, intid: u32) void {
@@ -256,7 +273,7 @@ pub fn go(self: *Machine, instructions: u64, host: ?core.Launch.Host) core.Launc
         .bus = &self.bus,
         .memory = &self.memory,
         .controller = self.controller(),
-        .services = &self.services,
+        .services = self.services[0..self.service_count],
         .exits = (instructions + quantum - 1) / quantum,
         .host = host,
     });
@@ -319,9 +336,13 @@ const file_limit: std.Io.Limit = .limited(1 << 30);
 /// to say goes to `say`.
 pub fn run(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, say: *std.Io.Writer, options: Options) !void {
     if (try options.complain(say, 1)) return;
-    // The complaint above has already refused a name that is not known.
-    const soc = options.soc() catch unreachable;
-    const board = options.board() catch unreachable;
+    // The complaint above has already refused a run with no tree.
+    const tree_path = options.machine.get("dtb").?;
+    const blob = std.Io.Dir.cwd().readFileAlloc(io, tree_path, gpa, file_limit) catch |err| {
+        try say.print("cannot read {s}: {t}\n", .{ tree_path, err });
+        return;
+    };
+    defer gpa.free(blob);
 
     const spi = options.asked("spi-nor") orelse Options.Device{};
     const reader = options.asked("sdhci") orelse Options.Device{};
@@ -343,12 +364,19 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, say: *std.Io
     }
     const media: Media = .{ .image = loaded[0], .fsbl = loaded[1], .firmware = loaded[2], .card = loaded[3] };
 
-    const machine = Machine.create(gpa, soc, board, media, out) catch |err| {
+    const machine = Machine.create(gpa, blob, media, out) catch |err| {
         try say.print("the board cannot be filled: {t}\n", .{err});
         return;
     };
     defer machine.destroy();
     machine.uart.watch = options.stop_on orelse &.{};
+    const skipped = machine.layout.skipped[0..machine.layout.skipped_count];
+    if (skipped.len > 0) {
+        try say.writeAll("not modelled:");
+        for (skipped) |name| try say.print(" {s}", .{name});
+        try say.writeAll("\n");
+        try say.flush();
+    }
 
     // A person at a terminal drives the guest's console. A run under a pipe, which is every gate,
     // is left alone.
@@ -396,9 +424,32 @@ fn stopped(machine: *const Machine, say: *std.Io.Writer) !void {
 
 const testing = std.testing;
 
-const uart_window = platform.find(.delta_v1, "uart-16550").?;
-const sdhci_window = platform.find(.delta_v1, "sdhci").?;
-const spi_nor = platform.find(.delta_v1, "spi-nor").?;
+/// Where the sample tree puts things.
+const ram_base = 0x8000_0000;
+const uart_window: Board.Window = .{ .base = 0x1000_0000, .len = 0x1000 };
+const sdhci_window: Board.Window = .{ .base = 0x1000_1000, .len = 0x1000 };
+const spi_nor: Board.Window = .{ .base = 0x2000_0000, .len = 16 * 1024 * 1024 };
+const fsbl_offset = 0x30_0000;
+const firmware_offset = 0x40_0000;
+
+fn testMachine(shape: Board.Sample, media: Media, sink: *std.Io.Writer) !*Machine {
+    const blob = try Board.sample(testing.allocator, shape);
+    defer testing.allocator.free(blob);
+    const machine = try Machine.create(testing.allocator, blob, media, sink);
+    // The names point into the blob, which is gone when this returns.
+    machine.layout.skipped_count = 0;
+    return machine;
+}
+
+/// The board of the tree `-Ddtb=` names, for the gates that boot a real image.
+fn gateMachine(media: Media, sink: *std.Io.Writer) !*Machine {
+    const path = @import("river-options").dtb;
+    const blob = try std.Io.Dir.cwd().readFileAlloc(testing.io, path, testing.allocator, file_limit);
+    defer testing.allocator.free(blob);
+    const machine = try Machine.create(testing.allocator, blob, media, sink);
+    machine.layout.skipped_count = 0;
+    return machine;
+}
 
 /// `lui rd, imm` puts the upper twenty bits in a register: opcode 0x37, rd at bit 7, imm at bit 12.
 fn lui(rd: u32, upper: u32) u32 {
@@ -431,7 +482,7 @@ fn place(machine: *Machine, at: u64, words: []const u32) void {
 test "a program in ram prints through the uart and the watch hears it" {
     var sink: std.Io.Writer.Allocating = .init(testing.allocator);
     defer sink.deinit();
-    const machine = try Machine.create(testing.allocator, .delta_v1, .ulx3s, .{}, &sink.writer);
+    const machine = try testMachine(.{}, .{}, &sink.writer);
     defer machine.destroy();
 
     const word = "ready\n";
@@ -448,8 +499,8 @@ test "a program in ram prints through the uart and the watch hears it" {
     program[used] = wfi_word;
     program[used + 1] = jump_back;
     used += 2;
-    place(machine, platform.ram_base, program[0..used]);
-    machine.cpu.hart.pc = platform.ram_base;
+    place(machine, ram_base, program[0..used]);
+    machine.cpu.hart.pc = ram_base;
     machine.uart.watch = "ready";
 
     var watcher: Watcher = .{ .heard = &machine.uart.said };
@@ -463,7 +514,7 @@ test "a program in ram prints through the uart and the watch hears it" {
 test "the uart answers across the whole window the board gives it" {
     var sink: std.Io.Writer.Allocating = .init(testing.allocator);
     defer sink.deinit();
-    const machine = try Machine.create(testing.allocator, .delta_v1, .ulx3s, .{}, &sink.writer);
+    const machine = try testMachine(.{}, .{}, &sink.writer);
     defer machine.destroy();
 
     // The port models eight registers and the board gives it a page, so the last word of the page
@@ -480,12 +531,12 @@ test "the uart answers across the whole window the board gives it" {
 test "a store from the hart reaches the card reader without a trap" {
     var sink: std.Io.Writer.Allocating = .init(testing.allocator);
     defer sink.deinit();
-    const machine = try Machine.create(testing.allocator, .delta_v1, .ulx3s, .{}, &sink.writer);
+    const machine = try testMachine(.{}, .{}, &sink.writer);
     defer machine.destroy();
 
     // t0 holds the base of the reader and t1 holds 1, which the first register takes as enable.
-    place(machine, platform.ram_base, &.{ lui(5, @intCast(sdhci_window.base >> 12)), addi(6, 0, 1), sw(6, 5) });
-    machine.cpu.hart.pc = platform.ram_base;
+    place(machine, ram_base, &.{ lui(5, @intCast(sdhci_window.base >> 12)), addi(6, 0, 1), sw(6, 5) });
+    machine.cpu.hart.pc = ram_base;
     machine.cpu.quantum = 3;
     _ = machine.go(3, null) catch |err| try testing.expectEqual(error.ExitsExhausted, err);
 
@@ -496,9 +547,9 @@ test "a store from the hart reaches the card reader without a trap" {
 test "the card reader answers its whole window and sees a card only when one is given" {
     var sink: std.Io.Writer.Allocating = .init(testing.allocator);
     defer sink.deinit();
-    const empty = try Machine.create(testing.allocator, .delta_v1, .ulx3s, .{}, &sink.writer);
+    const empty = try testMachine(.{}, .{}, &sink.writer);
     defer empty.destroy();
-    const full = try Machine.create(testing.allocator, .delta_v1, .ulx3s, .{ .card = "abc" }, &sink.writer);
+    const full = try testMachine(.{}, .{ .card = "abc" }, &sink.writer);
     defer full.destroy();
 
     const status = sdhci_window.base + device.Sdio.reg.status;
@@ -529,7 +580,7 @@ test "a block read through the bus lands in guest memory and a write changes the
     defer testing.allocator.free(file);
     @memset(file, 0);
     std.mem.writeInt(u32, file[3 * 512 ..][0..4], 0x600d_cafe, .little);
-    const machine = try Machine.create(testing.allocator, .delta_v1, .ulx3s, .{ .card = file }, &sink.writer);
+    const machine = try testMachine(.{}, .{ .card = file }, &sink.writer);
     defer machine.destroy();
 
     const reg = device.Sdio.reg;
@@ -550,7 +601,7 @@ test "a block read through the bus lands in guest memory and a write changes the
     const rca: u32 = @intCast(machine.bus.read(base + reg.resp0, .word) >> 16);
     _ = command(machine, 7, rca << 16, 3 << 6);
 
-    const buffer = platform.ram_base + 0x1000;
+    const buffer = ram_base + 0x1000;
     machine.bus.write(base + reg.adma_addr, .word, buffer);
     machine.bus.write(base + reg.blk_size, .word, 512);
     machine.bus.write(base + reg.blk_count, .word, 1);
@@ -568,7 +619,7 @@ test "a block read through the bus lands in guest memory and a write changes the
 test "the flash is erased where nobody wrote and holds each file where it was put" {
     var sink: std.Io.Writer.Allocating = .init(testing.allocator);
     defer sink.deinit();
-    const machine = try Machine.create(testing.allocator, .delta_v1, .ulx3s, .{
+    const machine = try testMachine(.{}, .{
         .fsbl = "first",
         .firmware = "second",
     }, &sink.writer);
@@ -577,18 +628,18 @@ test "the flash is erased where nobody wrote and holds each file where it was pu
     const at = spi_nor.base;
     try testing.expectEqual(@as(u64, 0xff), machine.bus.read(at, .byte));
     try testing.expectEqual(@as(u64, 0xff), machine.bus.read(at + spi_nor.len - 1, .byte));
-    try testing.expectEqual(@as(u64, 'f'), machine.bus.read(at + platform.fsbl_offset, .byte));
-    try testing.expectEqual(@as(u64, 't'), machine.bus.read(at + platform.fsbl_offset + 4, .byte));
-    try testing.expectEqual(@as(u64, 's'), machine.bus.read(at + platform.firmware_offset, .byte));
-    try testing.expectEqual(@as(u64, 'd'), machine.bus.read(at + platform.firmware_offset + 5, .byte));
+    try testing.expectEqual(@as(u64, 'f'), machine.bus.read(at + fsbl_offset, .byte));
+    try testing.expectEqual(@as(u64, 't'), machine.bus.read(at + fsbl_offset + 4, .byte));
+    try testing.expectEqual(@as(u64, 's'), machine.bus.read(at + firmware_offset, .byte));
+    try testing.expectEqual(@as(u64, 'd'), machine.bus.read(at + firmware_offset + 5, .byte));
     // The first stage is where the hart starts.
-    try testing.expectEqual(at + platform.fsbl_offset, machine.cpu.hart.pc);
+    try testing.expectEqual(at + fsbl_offset, machine.cpu.hart.pc);
 }
 
 test "an image fills the flash from its start and a part laid over it wins" {
     var sink: std.Io.Writer.Allocating = .init(testing.allocator);
     defer sink.deinit();
-    const machine = try Machine.create(testing.allocator, .delta_v1, .ulx3s, .{
+    const machine = try testMachine(.{}, .{
         .image = "abcd",
         .fsbl = "Z",
     }, &sink.writer);
@@ -597,7 +648,7 @@ test "an image fills the flash from its start and a part laid over it wins" {
     try testing.expectEqual(@as(u64, 'a'), machine.bus.read(spi_nor.base, .byte));
     try testing.expectEqual(@as(u64, 'd'), machine.bus.read(spi_nor.base + 3, .byte));
     try testing.expectEqual(@as(u64, 0xff), machine.bus.read(spi_nor.base + 4, .byte));
-    try testing.expectEqual(@as(u64, 'Z'), machine.bus.read(spi_nor.base + platform.fsbl_offset, .byte));
+    try testing.expectEqual(@as(u64, 'Z'), machine.bus.read(spi_nor.base + fsbl_offset, .byte));
 }
 
 test "a file that does not fit is refused before the guest starts" {
@@ -607,35 +658,35 @@ test "a file that does not fit is refused before the guest starts" {
     const big = try testing.allocator.alloc(u8, window + 1);
     defer testing.allocator.free(big);
 
-    try testing.expectError(error.ImageTooLong, Machine.create(testing.allocator, .delta_v1, .ulx3s, .{ .image = big }, &sink.writer));
+    try testing.expectError(error.ImageTooLong, testMachine(.{}, .{ .image = big }, &sink.writer));
     // One byte past the end from its offset, though shorter than the window.
-    const past = big[0 .. window - platform.fsbl_offset + 1];
-    try testing.expectError(error.FsblTooLong, Machine.create(testing.allocator, .delta_v1, .ulx3s, .{ .fsbl = past }, &sink.writer));
-    const past_firmware = big[0 .. window - platform.firmware_offset + 1];
-    try testing.expectError(error.FirmwareTooLong, Machine.create(testing.allocator, .delta_v1, .ulx3s, .{ .firmware = past_firmware }, &sink.writer));
+    const past = big[0 .. window - fsbl_offset + 1];
+    try testing.expectError(error.FsblTooLong, testMachine(.{}, .{ .fsbl = past }, &sink.writer));
+    const past_firmware = big[0 .. window - firmware_offset + 1];
+    try testing.expectError(error.FirmwareTooLong, testMachine(.{}, .{ .firmware = past_firmware }, &sink.writer));
     // A first stage that runs into the main firmware would lose its tail in silence.
-    const overlap = big[0 .. platform.firmware_offset - platform.fsbl_offset + 1];
-    try testing.expectError(error.FsblOverlapsFirmware, Machine.create(testing.allocator, .delta_v1, .ulx3s, .{
+    const overlap = big[0 .. firmware_offset - fsbl_offset + 1];
+    try testing.expectError(error.FsblOverlapsFirmware, testMachine(.{}, .{
         .fsbl = overlap,
         .firmware = "x",
     }, &sink.writer));
 
     // A file that ends exactly at the end of the window fits.
-    const exact = big[0 .. window - platform.firmware_offset];
-    const machine = try Machine.create(testing.allocator, .delta_v1, .ulx3s, .{ .firmware = exact }, &sink.writer);
+    const exact = big[0 .. window - firmware_offset];
+    const machine = try testMachine(.{}, .{ .firmware = exact }, &sink.writer);
     machine.destroy();
 }
 
 test "weir's first stage prints its banner from a flash image" {
     const path = @import("river-options").flash;
-    if (path.len == 0) return error.SkipZigTest;
+    if (path.len == 0 or @import("river-options").dtb.len == 0) return error.SkipZigTest;
 
     const image = try std.Io.Dir.cwd().readFileAlloc(testing.io, path, testing.allocator, file_limit);
     defer testing.allocator.free(image);
 
     var sink: std.Io.Writer.Allocating = .init(testing.allocator);
     defer sink.deinit();
-    const machine = try Machine.create(testing.allocator, .delta_v1, .ulx3s, .{ .image = image }, &sink.writer);
+    const machine = try gateMachine(.{ .image = image }, &sink.writer);
     defer machine.destroy();
     // The first line the first stage prints is its own string, which is what a gate may expect.
     machine.uart.watch = "Weir FSBL: memory bring-up + main load";
@@ -656,14 +707,14 @@ const gate_instructions: u64 = 50_000_000;
 
 test "weir's firmware reaches its self test and finds no block device in an empty slot" {
     const path = @import("river-options").flash;
-    if (path.len == 0) return error.SkipZigTest;
+    if (path.len == 0 or @import("river-options").dtb.len == 0) return error.SkipZigTest;
 
     const image = try std.Io.Dir.cwd().readFileAlloc(testing.io, path, testing.allocator, file_limit);
     defer testing.allocator.free(image);
 
     var sink: std.Io.Writer.Allocating = .init(testing.allocator);
     defer sink.deinit();
-    const machine = try Machine.create(testing.allocator, .delta_v1, .ulx3s, .{ .image = image }, &sink.writer);
+    const machine = try gateMachine(.{ .image = image }, &sink.writer);
     defer machine.destroy();
     // The firmware prints the first line through a call into machine mode and back, so hearing it
     // means the trap vector, the call and the return all worked. With nothing in the reader it then
@@ -681,7 +732,7 @@ test "weir's firmware reaches its self test and finds no block device in an empt
 
 test "weir's firmware reads the card, finds the boot program on it and loads it" {
     const options = @import("river-options");
-    if (options.flash.len == 0 or options.card.len == 0) return error.SkipZigTest;
+    if (options.flash.len == 0 or options.card.len == 0 or options.dtb.len == 0) return error.SkipZigTest;
 
     const image = try std.Io.Dir.cwd().readFileAlloc(testing.io, options.flash, testing.allocator, file_limit);
     defer testing.allocator.free(image);
@@ -690,7 +741,7 @@ test "weir's firmware reads the card, finds the boot program on it and loads it"
 
     var sink: std.Io.Writer.Allocating = .init(testing.allocator);
     defer sink.deinit();
-    const machine = try Machine.create(testing.allocator, .delta_v1, .ulx3s, .{ .image = image, .card = card }, &sink.writer);
+    const machine = try gateMachine(.{ .image = image, .card = card }, &sink.writer);
     defer machine.destroy();
     // Weir prints this line when it has read the file off the card and is about to jump into it.
     machine.uart.watch = "[uefi] PE entry";
@@ -708,13 +759,20 @@ test "weir's firmware reads the card, finds the boot program on it and loads it"
     try testing.expect(std.mem.indexOf(u8, said, "[boot] booting \\EFI\\BOOT\\BOOTRISCV64.EFI from device 0") != null);
 }
 
-test "a board's memory is as large as the board says" {
-    inline for (.{ platform.Board.ulx3s, platform.Board.arty_s7 }) |board| {
+test "a board's memory is as large as its tree says" {
+    for ([_]u32{ 32 * 1024 * 1024, 256 * 1024 * 1024 }) |len| {
         var sink: std.Io.Writer.Discarding = .init(&.{});
-        const machine = try Machine.create(testing.allocator, .delta_v1, board, .{}, &sink.writer);
+        const machine = try testMachine(.{ .ram = len }, .{}, &sink.writer);
         defer machine.destroy();
-        try testing.expectEqual(platform.ramBytes(board), machine.ram.len);
+        try testing.expectEqual(@as(usize, len), machine.ram.len);
     }
+}
+
+test "a card with no reader for it is refused" {
+    var sink: std.Io.Writer.Discarding = .init(&.{});
+    try testing.expectError(error.NoCardReader, testMachine(.{ .sdhci = false }, .{ .card = "abc" }, &sink.writer));
+    const machine = try testMachine(.{ .sdhci = false }, .{}, &sink.writer);
+    machine.destroy();
 }
 
 /// The terminal a person drives this machine from.
@@ -769,7 +827,7 @@ const Console = struct {
 
 test "weir boots the same with compiled blocks as with the interpreter alone" {
     const path = @import("river-options").flash;
-    if (path.len == 0) return error.SkipZigTest;
+    if (path.len == 0 or @import("river-options").dtb.len == 0) return error.SkipZigTest;
 
     const image = try std.Io.Dir.cwd().readFileAlloc(testing.io, path, testing.allocator, file_limit);
     defer testing.allocator.free(image);
@@ -780,7 +838,7 @@ test "weir boots the same with compiled blocks as with the interpreter alone" {
     var made: usize = 0;
     defer for (machines[0..made]) |machine| machine.destroy();
     for (&machines, &sinks) |*machine, *sink| {
-        machine.* = try Machine.create(testing.allocator, .delta_v1, .ulx3s, .{ .image = image }, &sink.writer);
+        machine.* = try gateMachine(.{ .image = image }, &sink.writer);
         made += 1;
         machine.*.uart.watch = "Weir Shell";
     }

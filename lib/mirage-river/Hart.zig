@@ -19,7 +19,6 @@ const execute = @import("execute.zig");
 
 const Bus = device.Bus;
 const csr = riscv64.csr;
-const platform = riscv64.platform;
 
 const Hart = @This();
 
@@ -567,6 +566,8 @@ pub fn step(self: *Hart) Stepped {
 }
 
 pub const Rig = struct {
+    pub const base = 0x8000_0000;
+
     bytes: [0x1_0000]u8 = @splat(0),
     store: device.Store = undefined,
     devices: [1]Bus.Device = undefined,
@@ -575,9 +576,9 @@ pub const Rig = struct {
 
     pub fn init(self: *Rig) void {
         self.store = .{ .bytes = &self.bytes, .writable = true };
-        self.devices = .{self.store.device(platform.ram_base)};
+        self.devices = .{self.store.device(base)};
         self.bus = .{ .devices = &self.devices };
-        self.hart = .{ .bus = &self.bus, .pc = platform.ram_base };
+        self.hart = .{ .bus = &self.bus, .pc = base };
     }
 };
 
@@ -597,7 +598,7 @@ test "a misaligned load and store trap with the address and an aligned one does 
     var rig: Rig = .{};
     rig.init();
     const hart = &rig.hart;
-    const base = platform.ram_base;
+    const base = Rig.base;
 
     try testing.expectError(error.Trapped, hart.load(base + 2, .word, false));
     try testing.expectEqual(csr.Cause.load_address_misaligned, hart.fault.cause);
@@ -622,7 +623,7 @@ test "a load and a store reach memory and a signed load extends the sign" {
     var rig: Rig = .{};
     rig.init();
     const hart = &rig.hart;
-    const base = platform.ram_base;
+    const base = Rig.base;
 
     try hart.store(base + 8, .double, 0x8070_6050_4030_20f0);
     try testing.expectEqual(@as(u64, 0xf0), try hart.load(base + 8, .byte, false));
@@ -640,15 +641,15 @@ test "a trap writes mepc with the faulting pc" {
     var rig: Rig = .{};
     rig.init();
     const hart = &rig.hart;
-    hart.pc = platform.ram_base + 0x40;
-    hart.mtvec = platform.ram_base + 0x100;
+    hart.pc = Rig.base + 0x40;
+    hart.mtvec = Rig.base + 0x100;
 
     hart.trap(.{ .cause = .illegal_instruction, .tval = 0x1234 });
 
-    try testing.expectEqual(@as(u64, platform.ram_base + 0x40), hart.mepc);
+    try testing.expectEqual(@as(u64, Rig.base + 0x40), hart.mepc);
     try testing.expectEqual(@as(u64, 2), hart.mcause);
     try testing.expectEqual(@as(u64, 0x1234), hart.mtval);
-    try testing.expectEqual(@as(u64, platform.ram_base + 0x100), hart.pc);
+    try testing.expectEqual(@as(u64, Rig.base + 0x100), hart.pc);
 }
 
 test "a trap into machine mode saves the privilege and the interrupt enable" {
@@ -678,7 +679,7 @@ test "mtvec mode zero sends every cause to the base and mode one vectors an inte
     var rig: Rig = .{};
     rig.init();
     const hart = &rig.hart;
-    const base: u64 = platform.ram_base + 0x200;
+    const base: u64 = Rig.base + 0x200;
 
     hart.mtvec = base;
     hart.trapInterrupt(.machine_timer);
@@ -698,17 +699,17 @@ test "a delegated trap goes to supervisor mode and a machine trap stays in machi
     rig.init();
     const hart = &rig.hart;
     hart.medeleg = 1 << @backingInt(csr.Cause.ecall_from_u);
-    hart.stvec = platform.ram_base + 0x300;
-    hart.mtvec = platform.ram_base + 0x400;
-    hart.pc = platform.ram_base + 0x10;
+    hart.stvec = Rig.base + 0x300;
+    hart.mtvec = Rig.base + 0x400;
+    hart.pc = Rig.base + 0x10;
     hart.privilege = .user;
     hart.mstatus = status.sie;
 
     hart.trap(.{ .cause = .ecall_from_u, .tval = 0 });
 
     try testing.expectEqual(Privilege.supervisor, hart.privilege);
-    try testing.expectEqual(@as(u64, platform.ram_base + 0x300), hart.pc);
-    try testing.expectEqual(@as(u64, platform.ram_base + 0x10), hart.sepc);
+    try testing.expectEqual(@as(u64, Rig.base + 0x300), hart.pc);
+    try testing.expectEqual(@as(u64, Rig.base + 0x10), hart.sepc);
     try testing.expectEqual(@as(u64, 8), hart.scause);
     try std.testing.expect(hart.mstatus & status.spie != 0);
     try std.testing.expect(hart.mstatus & status.sie == 0);
@@ -718,7 +719,7 @@ test "a delegated trap goes to supervisor mode and a machine trap stays in machi
     hart.privilege = .machine;
     hart.trap(.{ .cause = .ecall_from_u, .tval = 0 });
     try testing.expectEqual(Privilege.machine, hart.privilege);
-    try testing.expectEqual(@as(u64, platform.ram_base + 0x400), hart.pc);
+    try testing.expectEqual(@as(u64, Rig.base + 0x400), hart.pc);
 }
 
 test "a register of a higher privilege faults and a lower one does not" {
@@ -831,7 +832,7 @@ test "fetch reads a compressed and a full width instruction" {
     var rig: Rig = .{};
     rig.init();
     const hart = &rig.hart;
-    const base = platform.ram_base;
+    const base = Rig.base;
 
     // addi x1, x0, 1 as a full word, then c.li x1, 1 right after it.
     rig.bus.write(base, .word, 0x0010_0093);
@@ -863,7 +864,7 @@ test "an address no device owns raises an access fault by the kind of access" {
     rig.init();
     const hart = &rig.hart;
     // One page below the store, which the rig puts at the start of RAM.
-    const nowhere = platform.ram_base - 0x1000;
+    const nowhere = Rig.base - 0x1000;
 
     try testing.expectError(error.Trapped, hart.load(nowhere, .double, false));
     try testing.expectEqual(csr.Cause.load_access_fault, hart.fault.cause);
@@ -998,7 +999,7 @@ test "step takes the interrupt in place of the instruction and a handler runs ne
     var rig: Rig = .{};
     rig.init();
     const hart = &rig.hart;
-    const base = platform.ram_base;
+    const base = Rig.base;
     rig.bus.write(base, .word, 0x0010_0093); // addi x1, x0, 1, which must not run first.
     rig.bus.write(base + 0x40, .word, 0x0020_0113); // addi x2, x0, 2, the handler.
     hart.mtvec = base + 0x40;
@@ -1018,10 +1019,10 @@ test "step takes the interrupt in place of the instruction and a handler runs ne
 }
 
 const paged = struct {
-    const root_at = platform.ram_base + 0x1000;
-    const mid_at = platform.ram_base + 0x2000;
-    const leaf_at = platform.ram_base + 0x3000;
-    const page_at = platform.ram_base + 0x4000;
+    const root_at = Rig.base + 0x1000;
+    const mid_at = Rig.base + 0x2000;
+    const leaf_at = Rig.base + 0x3000;
+    const page_at = Rig.base + 0x4000;
     /// Its three indexes are 1, 0 and 1, so no level of the walk reads index zero by luck.
     const va: u64 = (1 << 30) | (1 << pte.page_shift);
     const word: u32 = 0x0010_0093;
@@ -1103,7 +1104,7 @@ test "a 2 MiB and a 1 GiB superpage translate and an unaligned one faults" {
     var rig: Rig = .{};
     paged.start(&rig);
     const hart = &rig.hart;
-    const base = platform.ram_base;
+    const base = Rig.base;
     const flags = pte.v | pte.r | pte.w | pte.a | pte.d;
     const offset = 0x8000;
     rig.bus.write(base + offset, .double, 0x0123_4567_89ab_cdef);
@@ -1160,7 +1161,7 @@ test "a table entry the bus does not own is an access fault carrying the virtual
     const hart = &rig.hart;
     paged.on(&rig, .supervisor);
     // One page below RAM, where no device answers.
-    hart.satp = @as(u64, satp_sv39) << 60 | (platform.ram_base - 0x1000) >> pte.page_shift;
+    hart.satp = @as(u64, satp_sv39) << 60 | (Rig.base - 0x1000) >> pte.page_shift;
 
     try testing.expectError(error.Trapped, hart.load(paged.va, .byte, false));
     try testing.expectEqual(csr.Cause.load_access_fault, hart.fault.cause);
@@ -1213,7 +1214,7 @@ test "machine mode ignores paging and MPRV makes a load but not a fetch translat
     var rig: Rig = .{};
     paged.start(&rig);
     const hart = &rig.hart;
-    const base = platform.ram_base;
+    const base = Rig.base;
     _ = paged.map(&rig, paged.va, paged.page_at, pte.v | pte.r | pte.x | pte.a);
     paged.on(&rig, .machine);
     rig.bus.write(base + 0x40, .word, paged.word);
@@ -1305,7 +1306,7 @@ test "an address that is not a sign extension of bit 38 faults before any walk" 
     const hart = &rig.hart;
     paged.on(&rig, .supervisor);
     // A walk from this root would be an access fault, so a page fault proves there was none.
-    hart.satp = @as(u64, satp_sv39) << 60 | (platform.ram_base - 0x1000) >> pte.page_shift;
+    hart.satp = @as(u64, satp_sv39) << 60 | (Rig.base - 0x1000) >> pte.page_shift;
 
     const bad = [_]u64{
         1 << 39,

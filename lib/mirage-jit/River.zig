@@ -20,7 +20,6 @@ const vulcan = @import("vulcan-target");
 const Hart = river.Hart;
 const Clock = river.Clock;
 const decode = vulcan.riscv64.decode;
-const platform = riscv64.platform;
 const Bus = device.Bus;
 const Function = ir.function.Function;
 const Value = ir.function.Value;
@@ -571,7 +570,7 @@ fn compile(self: *Jit, start: u64, bytes: []const u8, most: u32) !?Made {
     return .{ .code = code, .bytes = kept, .words = held, .count = count, .pcs = pcs, .cycles = cycles };
 }
 
-const scratch_at = platform.ram_base + 0x8000;
+const scratch_at = river.Hart.Rig.base + 0x8000;
 const scratch_len = 0x1000;
 
 const Twin = struct {
@@ -583,7 +582,7 @@ const Twin = struct {
     fn init(self: *Twin) void {
         self.interpreted.init();
         self.compiled.init();
-        self.windows = .{.{ .base = platform.ram_base, .bytes = &self.compiled.bytes }};
+        self.windows = .{.{ .base = river.Hart.Rig.base, .bytes = &self.compiled.bytes }};
         self.jit = .{ .allocator = testing.allocator(), .windows = &self.windows };
         for ([_]*Hart{ &self.interpreted.hart, &self.compiled.hart }) |hart| hart.mstatus = Hart.status.fs;
     }
@@ -698,7 +697,7 @@ test "random straight line code leaves a block and the interpreter in the same s
 
         for (1..32) |reg| twin.seed(@intCast(reg), if (random.boolean()) random.int(u64) else edges[random.uintLessThan(usize, edges.len)]);
         twin.seed(base_reg, scratch_at);
-        var at: u64 = platform.ram_base;
+        var at: u64 = river.Hart.Rig.base;
         for (0..40) |_| {
             twin.put(at, randomWord(random));
             at += 4;
@@ -726,7 +725,7 @@ test "every branch and jump agrees, taken and not" {
         twin.seed(1, pair[0]);
         twin.seed(2, pair[1]);
         // beq x1, x2, +16 with the funct3 of each branch.
-        twin.put(platform.ram_base, 0x0020_8863 | funct3 << 12);
+        twin.put(river.Hart.Rig.base, 0x0020_8863 | funct3 << 12);
         _ = try twin.agree();
     };
 
@@ -736,7 +735,7 @@ test "every branch and jump agrees, taken and not" {
         twin.init();
         defer twin.jit.deinit();
         twin.seed(1, scratch_at);
-        twin.put(platform.ram_base, word);
+        twin.put(river.Hart.Rig.base, word);
         _ = try twin.agree();
     }
 }
@@ -749,13 +748,13 @@ test "a block is made again when the bytes under it change" {
     defer twin.jit.deinit();
 
     // addi x1, x1, 1 then wfi.
-    twin.put(platform.ram_base, 0x0010_8093);
-    twin.put(platform.ram_base + 4, 0x1050_0073);
+    twin.put(river.Hart.Rig.base, 0x0010_8093);
+    twin.put(river.Hart.Rig.base + 4, 0x1050_0073);
     _ = try twin.agree();
 
-    twin.put(platform.ram_base, 0x0020_8093);
-    twin.compiled.hart.pc = platform.ram_base;
-    twin.interpreted.hart.pc = platform.ram_base;
+    twin.put(river.Hart.Rig.base, 0x0020_8093);
+    twin.compiled.hart.pc = river.Hart.Rig.base;
+    twin.interpreted.hart.pc = river.Hart.Rig.base;
     _ = try twin.agree();
     try testing.expectEqual(@as(u64, 3), twin.compiled.hart.x[1]);
 }
@@ -767,10 +766,10 @@ test "a block does not run where a timer falls due inside it" {
     twin.init();
     defer twin.jit.deinit();
 
-    twin.put(platform.ram_base, 0x0010_8093);
-    twin.put(platform.ram_base + 4, 0x1050_0073);
+    twin.put(river.Hart.Rig.base, 0x0010_8093);
+    twin.put(river.Hart.Rig.base + 4, 0x1050_0073);
     try testing.expectEqual(@as(u32, 1), twin.jit.run(&twin.compiled.hart, Clock.cycles.simple, max_block).spent);
-    twin.compiled.hart.pc = platform.ram_base;
+    twin.compiled.hart.pc = river.Hart.Rig.base;
     twin.compiled.hart.cycles = 0;
     try testing.expectEqual(@as(u32, 2), twin.jit.run(&twin.compiled.hart, Clock.cycles.simple + 1, max_block).spent);
 }
@@ -788,9 +787,9 @@ test "a load from outside memory writes its register and ends the block" {
     twin.seed(base_reg, scratch_at);
 
     // ld x1, 0(x5), addi x2, x1, 1 then wfi.
-    twin.put(platform.ram_base, 0x0002_b083);
-    twin.put(platform.ram_base + 4, 0x0010_8113);
-    twin.put(platform.ram_base + 8, 0x1050_0073);
+    twin.put(river.Hart.Rig.base, 0x0002_b083);
+    twin.put(river.Hart.Rig.base + 4, 0x0010_8113);
+    twin.put(river.Hart.Rig.base + 8, 0x1050_0073);
     try std.testing.expectEqual(@as(u32, 1), try twin.agree());
     try testing.expectEqual(@as(u64, 0x1234), twin.compiled.hart.x[1]);
 }

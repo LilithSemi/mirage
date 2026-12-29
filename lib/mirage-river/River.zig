@@ -15,7 +15,9 @@ const Hart = @import("Hart.zig");
 const execute = @import("execute.zig");
 
 const csr = riscv64.csr;
-const platform = riscv64.platform;
+/// The contexts of the controller, one for each privilege.
+pub const machine_context = 0;
+pub const supervisor_context = 1;
 
 const River = @This();
 
@@ -106,8 +108,8 @@ fn poll(self: *River) void {
         // through the second context, and driving the first alone reaches an operating system
         // with no device interrupts at all.
         var lines = self.hart.lines & ~external;
-        if (plic.signalled(platform.machine_context)) lines |= csr.bit(.machine_external);
-        if (plic.signalled(platform.supervisor_context)) lines |= csr.bit(.supervisor_external);
+        if (plic.signalled(machine_context)) lines |= csr.bit(.machine_external);
+        if (plic.signalled(supervisor_context)) lines |= csr.bit(.supervisor_external);
         self.hart.lines = lines;
     }
 }
@@ -210,7 +212,7 @@ fn getRegister(ctx: *anyopaque, vcpu: Backend.VcpuId, reg: Backend.Register) Bac
 /// The base of RAM holds `count` nops. An `addi x0, x0, 0` is 0x0000_0013 by the I-type layout:
 /// opcode 0x13 and every other field zero.
 fn nops(rig: *Hart.Rig, count: usize) void {
-    for (0..count) |index| rig.bus.write(platform.ram_base + 4 * index, .word, 0x0000_0013);
+    for (0..count) |index| rig.bus.write(Hart.Rig.base + 4 * index, .word, 0x0000_0013);
 }
 
 fn riverOf(rig: *Hart.Rig) River {
@@ -275,29 +277,29 @@ test "a run ends with a quantum exit after exactly quantum instructions" {
 
     try testing.expectEqual(@as(Backend.Exit, .interrupted), try hv.run(id));
     // Five instructions of four bytes each.
-    try testing.expectEqual(@as(u64, platform.ram_base + 20), river.hart.pc);
+    try testing.expectEqual(@as(u64, Hart.Rig.base + 20), river.hart.pc);
     try testing.expectEqual(@as(u64, 5), river.hart.instret);
 
     try testing.expectEqual(@as(Backend.Exit, .interrupted), try hv.run(id));
-    try testing.expectEqual(@as(u64, platform.ram_base + 40), river.hart.pc);
+    try testing.expectEqual(@as(u64, Hart.Rig.base + 40), river.hart.pc);
 }
 
 test "a wfi ends the run with a wfi exit and the next run carries on past it" {
     var rig: Hart.Rig = .{};
     rig.init();
     // wfi is 0x1050_0073 in the privileged specification.
-    rig.bus.write(platform.ram_base, .word, 0x1050_0073);
-    rig.bus.write(platform.ram_base + 4, .word, 0x0000_0013);
-    rig.bus.write(platform.ram_base + 8, .word, 0x0000_0013);
+    rig.bus.write(Hart.Rig.base, .word, 0x1050_0073);
+    rig.bus.write(Hart.Rig.base + 4, .word, 0x0000_0013);
+    rig.bus.write(Hart.Rig.base + 8, .word, 0x0000_0013);
     var river = riverOf(&rig);
     river.quantum = 2;
     const hv = river.backend();
     const id = try hv.addVcpu();
 
     try testing.expectEqual(@as(Backend.Exit, .wfi), try hv.run(id));
-    try testing.expectEqual(@as(u64, platform.ram_base + 4), river.hart.pc);
+    try testing.expectEqual(@as(u64, Hart.Rig.base + 4), river.hart.pc);
     try testing.expectEqual(@as(Backend.Exit, .interrupted), try hv.run(id));
-    try testing.expectEqual(@as(u64, platform.ram_base + 12), river.hart.pc);
+    try testing.expectEqual(@as(u64, Hart.Rig.base + 12), river.hart.pc);
 }
 
 test "the external line takes a trap only when mie and mstatus allow it" {
@@ -308,14 +310,14 @@ test "the external line takes a trap only when mie and mstatus allow it" {
     river.quantum = 3;
     const hv = river.backend();
     const id = try hv.addVcpu();
-    const handler = platform.ram_base + 0x400;
+    const handler = Hart.Rig.base + 0x400;
     river.hart.mtvec = handler;
 
     // The line is up, but MEIE and MIE are clear.
     try hv.setInterrupt(id, true);
     _ = try hv.run(id);
     try testing.expectEqual(@as(u64, 0), river.hart.mcause);
-    try testing.expectEqual(@as(u64, platform.ram_base + 12), river.hart.pc);
+    try testing.expectEqual(@as(u64, Hart.Rig.base + 12), river.hart.pc);
 
     // MEIE alone is not enough in machine mode.
     river.hart.mie = csr.bit(.machine_external);
@@ -342,7 +344,7 @@ test "lowering the external line stops the interrupt" {
     river.quantum = 1;
     const hv = river.backend();
     const id = try hv.addVcpu();
-    river.hart.mtvec = platform.ram_base + 0x400;
+    river.hart.mtvec = Hart.Rig.base + 0x400;
     river.hart.mie = csr.bit(.machine_external);
     river.hart.mstatus |= Hart.status.mie;
 
@@ -350,7 +352,7 @@ test "lowering the external line stops the interrupt" {
     try hv.setInterrupt(id, false);
     _ = try hv.run(id);
     try testing.expectEqual(@as(u64, 0), river.hart.mcause);
-    try testing.expectEqual(@as(u64, platform.ram_base + 4), river.hart.pc);
+    try testing.expectEqual(@as(u64, Hart.Rig.base + 4), river.hart.pc);
 }
 
 test "an mmio completion is a fault because this backend serves the bus itself" {
@@ -375,7 +377,7 @@ test "a timer the guest armed in the clint arrives, and a later deadline does no
     river.quantum = 1;
     const hv = river.backend();
     const id = try hv.addVcpu();
-    river.hart.mtvec = platform.ram_base + 0x80;
+    river.hart.mtvec = Hart.Rig.base + 0x80;
     river.hart.mie = csr.bit(.machine_timer);
     river.hart.mstatus |= Hart.status.mie;
 
@@ -408,7 +410,7 @@ test "a software interrupt from the clint arrives as the machine software interr
     river.quantum = 1;
     const hv = river.backend();
     const id = try hv.addVcpu();
-    river.hart.mtvec = platform.ram_base + 0x400;
+    river.hart.mtvec = Hart.Rig.base + 0x400;
     river.hart.mie = csr.bit(.machine_software);
     river.hart.mstatus |= Hart.status.mie;
 
@@ -432,15 +434,15 @@ test "an idle hart is carried to its timer rather than waiting an exit at a time
     // A hart that may take the machine timer, waiting on a wfi at the start of RAM.
     engine.hart.mie = csr.bit(.machine_timer);
     engine.hart.mstatus = 1 << 3;
-    engine.hart.mtvec = platform.ram_base + 0x100;
+    engine.hart.mtvec = Hart.Rig.base + 0x100;
     // A `wfi` to wait on, and another where the trap lands, so the hart stops there rather than
     // running into memory nobody wrote.
-    rig.bus.write(platform.ram_base, .word, 0x1050_0073);
-    rig.bus.write(platform.ram_base + 0x100, .word, 0x1050_0073);
-    engine.hart.pc = platform.ram_base;
+    rig.bus.write(Hart.Rig.base, .word, 0x1050_0073);
+    rig.bus.write(Hart.Rig.base + 0x100, .word, 0x1050_0073);
+    engine.hart.pc = Hart.Rig.base;
 
     // One second of this board's time, which is the timebase, and well past any quantum.
-    const due = platform.timebaseHz(.ulx3s);
+    const due = 33_333_333;
     clint.mtimecmp[0] = due;
 
     const exit = try hv.run(0);
@@ -451,7 +453,7 @@ test "an idle hart is carried to its timer rather than waiting an exit at a time
     try std.testing.expect(engine.hart.cycles >= due);
     try testing.expectEqual(csr.interrupt(.machine_timer), engine.hart.mcause);
     // The `wfi` retired before the hart idled, so the trap belongs to the instruction after it.
-    try testing.expectEqual(platform.ram_base + 4, engine.hart.mepc);
+    try testing.expectEqual(Hart.Rig.base + 4, engine.hart.mepc);
 }
 
 test "an idle hart with no timer set still comes back to its caller" {
@@ -466,12 +468,12 @@ test "an idle hart with no timer set still comes back to its caller" {
     const hv = engine.backend();
     _ = try hv.addVcpu();
 
-    rig.bus.write(platform.ram_base, .word, 0x1050_0073);
-    engine.hart.pc = platform.ram_base;
+    rig.bus.write(Hart.Rig.base, .word, 0x1050_0073);
+    engine.hart.pc = Hart.Rig.base;
 
     // Nobody armed either timer, so there is nothing to be carried to.
     try testing.expectEqual(@as(Backend.Exit, .wfi), try hv.run(0));
-    try std.testing.expect(engine.hart.cycles < platform.timebaseHz(.ulx3s));
+    try std.testing.expect(engine.hart.cycles < 33_333_333);
 }
 
 test "a device reaches a supervisor guest through the controller's own context" {
@@ -479,7 +481,7 @@ test "a device reaches a supervisor guest through the controller's own context" 
     rig.init();
     var engine: River = .{ .hart = rig.hart };
     engine.hart.bus = &rig.bus;
-    var plic: device.Plic = .{ .sources = platform.plic_sources, .contexts = 2 };
+    var plic: device.Plic = .{ .sources = 5, .contexts = 2 };
     engine.plic = &plic;
     const hv = engine.backend();
     _ = try hv.addVcpu();
@@ -490,16 +492,16 @@ test "a device reaches a supervisor guest through the controller's own context" 
     engine.hart.mideleg = csr.bit(.supervisor_external);
     engine.hart.mie = csr.bit(.supervisor_external);
     engine.hart.mstatus = Hart.status.sie;
-    engine.hart.stvec = platform.ram_base + 0x200;
-    rig.bus.write(platform.ram_base, .word, 0x1050_0073);
-    rig.bus.write(platform.ram_base + 0x200, .word, 0x1050_0073);
-    engine.hart.pc = platform.ram_base;
+    engine.hart.stvec = Hart.Rig.base + 0x200;
+    rig.bus.write(Hart.Rig.base, .word, 0x1050_0073);
+    rig.bus.write(Hart.Rig.base + 0x200, .word, 0x1050_0073);
+    engine.hart.pc = Hart.Rig.base;
 
     // The uart's source, as the board numbers it, let through to the supervisor context alone.
-    const source = platform.find(.delta_v1, "uart-16550").?.irq;
-    var gate = plic.device(platform.find(.delta_v1, "plic").?.base);
+    const source = 1;
+    var gate = plic.device(0x400_0000);
     gate.vtable.write(gate.ctx, device.Plic.reg.priority(source), .word, 1);
-    gate.vtable.write(gate.ctx, device.Plic.reg.enable(platform.supervisor_context) + source / 8, .byte, @as(u64, 1) << @intCast(source % 8));
+    gate.vtable.write(gate.ctx, device.Plic.reg.enable(supervisor_context) + source / 8, .byte, @as(u64, 1) << @intCast(source % 8));
     plic.raise(source);
 
     _ = try hv.run(0);
@@ -507,6 +509,6 @@ test "a device reaches a supervisor guest through the controller's own context" 
     // The guest took it as a supervisor external interrupt, not a machine one. The handler ran
     // its own `wfi`, which retires, so the program counter sits just past it.
     try testing.expectEqual(csr.interrupt(.supervisor_external), engine.hart.scause);
-    try testing.expectEqual(platform.ram_base + 0x204, engine.hart.pc);
+    try testing.expectEqual(Hart.Rig.base + 0x204, engine.hart.pc);
     try testing.expectEqual(Hart.Privilege.supervisor, engine.hart.privilege);
 }

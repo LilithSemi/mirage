@@ -307,7 +307,6 @@ pub fn build(b: *std.Build) void {
                 .optimize = optimize,
                 .imports = &.{
                     .{ .name = "mirage-device", .module = device },
-                    .{ .name = "mirage-riscv64", .module = riscv64 },
                 },
             }),
         });
@@ -318,6 +317,7 @@ pub fn build(b: *std.Build) void {
         const river_options = b.addOptions();
         river_options.addOption([]const u8, "flash", flash_path);
         river_options.addOption([]const u8, "card", card_path);
+        river_options.addOption([]const u8, "dtb", b.option([]const u8, "dtb", "The device tree of the River gates") orelse "");
         const river_tests = b.addTest(.{
             .name = "river",
             .root_module = b.createModule(.{
@@ -338,7 +338,7 @@ pub fn build(b: *std.Build) void {
         const run_river_tests = b.addRunArtifact(river_tests);
         run_river_tests.skip_foreign_checks = true;
         test_step.dependOn(&run_river_tests.step);
-        b.step("test-river", "Run a River machine, and Weir when -Dflash= names a flash image and -Dcard= a card")
+        b.step("test-river", "Run a River machine, and Weir when -Ddtb= and -Dflash= name a tree and an image")
             .dependOn(&run_river_tests.step);
 
         const run_option_tests = b.addRunArtifact(option_tests);

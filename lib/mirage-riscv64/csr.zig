@@ -103,12 +103,6 @@ test "an interrupt cause sets the high bit and an exception does not" {
     try testing.expectEqual(@as(u64, 0x800), bit(.machine_external));
 }
 
-test "the external interrupt numbers agree with the board's device tree" {
-    const platform = @import("platform.zig");
-    try testing.expectEqual(platform.machine_external, @backingInt(Interrupt.machine_external));
-    try testing.expectEqual(platform.supervisor_external, @backingInt(Interrupt.supervisor_external));
-}
-
 /// Performance counters this board builds, beside the cycle, time and instruction counters every
 /// hart has. River's RC1.f gives Delta V1 four, so `mhpmcounter3` to `mhpmcounter6` exist.
 pub const hpm_counters = 4;

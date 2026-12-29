@@ -2,10 +2,8 @@
 //! time follows what it ran. A guest that read the host's clock would see a machine as fast as
 //! the host, and a firmware timeout that only appears near 1 MIPS would never appear.
 //!
-//! The hart counts cycles at the board's `platform.timebaseHz`, the same rate `mtime` advances
-//! at. So one number serves both the `mcycle` register and the clock the CLINT answers from. The
-//! count is never scaled, so the clock holds no board and the board only matters to whoever turns
-//! cycles into seconds.
+//! `mtime` advances at the rate the hart counts cycles. So one number serves both the `mcycle`
+//! register and the clock the CLINT answers from.
 
 const std = @import("std");
 const testing = @import("mirage-testing");
@@ -14,8 +12,6 @@ const riscv64 = @import("mirage-riscv64");
 const decode = @import("vulcan-target").riscv64.decode;
 
 const Hart = @import("Hart.zig");
-
-const platform = riscv64.platform;
 
 const Clock = @This();
 
@@ -69,8 +65,8 @@ test "mtime is the cycles of the instructions the hart retired, at the timebase"
 
     // addi, lw, mul, div, fence and sd, one of each class and the memory class twice.
     const words = [_]u32{ 0x0012_8313, 0x0004_2303, 0x0252_8333, 0x0252_c333, 0x0ff0_000f, 0x0054_3023 };
-    for (words, 0..) |word, index| rig.bus.write(platform.ram_base + 4 * index, .word, word);
-    hart.set(8, platform.ram_base + 0x1000);
+    for (words, 0..) |word, index| rig.bus.write(Hart.Rig.base + 4 * index, .word, word);
+    hart.set(8, Hart.Rig.base + 0x1000);
 
     for (words) |_| _ = hart.step();
 
