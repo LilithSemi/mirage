@@ -85,6 +85,8 @@ pub const NorFlash = @import("mirage-device/NorFlash.zig");
 pub const Store = @import("mirage-device/Store.zig");
 pub const CtrlProto = @import("mirage-device/CtrlProto.zig");
 pub const ResetController = @import("mirage-device/ResetController.zig");
+pub const ScanoutDisplay = @import("mirage-device/ScanoutDisplay.zig");
+pub const FlashPort = @import("mirage-device/FlashPort.zig");
 pub const Clint = @import("mirage-device/Clint.zig");
 pub const Plic = @import("mirage-device/Plic.zig");
 pub const Sdio = @import("mirage-device/Sdio.zig");
@@ -116,6 +118,8 @@ test {
     _ = NorFlash;
     _ = Store;
     _ = Clint;
+    _ = FlashPort;
+    _ = ScanoutDisplay;
     _ = ResetController;
     _ = CtrlProto;
     _ = Plic;

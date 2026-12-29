@@ -7,7 +7,7 @@ const testing = @import("mirage-testing");
 
 const Board = @This();
 
-pub const Kind = enum { maskrom, flash, sram, clint, plic, uart, sdhci, ctrl_proto, spd_info, reset };
+pub const Kind = enum { maskrom, flash, sram, clint, plic, uart, sdhci, ctrl_proto, spd_info, reset, display, flash_port };
 
 pub const Window = struct {
     base: u64,
@@ -39,6 +39,11 @@ plic_sources: u32,
 /// Where the first stage and the firmware start in the flash.
 fsbl_offset: u64,
 firmware_offset: ?u64,
+/// The partitions of the flash, in the order the tree lists them.
+partitions: [device.FlashPort.max_partitions]device.FlashPort.Partition,
+partition_count: usize,
+/// The mode of the display, where there is one.
+screen: device.ScanoutDisplay.Mode = .{},
 /// The `model` of the root node. It points into the blob.
 model: []const u8,
 
@@ -69,6 +74,7 @@ const Node = struct {
     spd_base: []const u8 = "",
     spd_size: u32 = 0,
     ndev: u32 = 0,
+    screen: device.ScanoutDisplay.Mode = .{},
 
     fn is(self: Node, name: []const u8) bool {
         var each = std.mem.splitScalar(u8, self.compatible, 0);
@@ -97,6 +103,24 @@ fn window(node: Node, parent: Node) Error!Window {
     return .{ .base = base, .len = len };
 }
 
+/// Take one property of a display node. A name that is not part of the mode is left alone.
+fn screenProp(mode: *device.ScanoutDisplay.Mode, name: []const u8, value: u32) void {
+    const h = &mode.horizontal;
+    const v = &mode.vertical;
+    const fields = [_]struct { []const u8, *u32 }{
+        .{ "hactive", &h.active },           .{ "vactive", &v.active },
+        .{ "hfront-porch", &h.front_porch }, .{ "vfront-porch", &v.front_porch },
+        .{ "hsync-len", &h.sync },           .{ "vsync-len", &v.sync },
+        .{ "hback-porch", &h.back_porch },   .{ "vback-porch", &v.back_porch },
+        .{ "strides", &mode.stride },        .{ "pixel-clock-hz", &mode.pixel_clock },
+    };
+    for (fields) |field| {
+        if (std.mem.eql(u8, name, field[0])) field[1].* = value;
+    }
+    if (std.mem.eql(u8, name, "hsync-active")) h.positive = value != 0;
+    if (std.mem.eql(u8, name, "vsync-active")) v.positive = value != 0;
+}
+
 pub fn parse(blob: []const u8) Error!Board {
     const reader = dtree.Reader.initBuffer(blob) catch return error.BadTree;
     var walk = reader.nodeIterator();
@@ -113,6 +137,8 @@ pub fn parse(blob: []const u8) Error!Board {
         .fsbl_offset = 0,
         .firmware_offset = null,
         .model = "",
+        .partitions = undefined,
+        .partition_count = 0,
     };
     var fsbl: ?u64 = null;
 
@@ -150,6 +176,8 @@ pub fn parse(blob: []const u8) Error!Board {
                 node.spd_base = prop.value;
             } else if (std.mem.eql(u8, prop.name, "harbor,spd-info-size")) {
                 node.spd_size = cell(prop.value, 0) orelse return error.BadTree;
+            } else if (std.mem.startsWith(u8, prop.name, "harbor,")) {
+                if (cell(prop.value, 0)) |value| screenProp(&node.screen, prop.name["harbor,".len..], value);
             } else if (std.mem.eql(u8, prop.name, "riscv,ndev")) {
                 node.ndev = cell(prop.value, 0) orelse return error.BadTree;
             }
@@ -164,6 +192,11 @@ pub fn parse(blob: []const u8) Error!Board {
 
             if (depth >= 2 and stack[depth - 2].is("jedec,spi-nor")) {
                 const offset = try number(node.reg, 0, parent.address_cells);
+                if (self.partition_count < self.partitions.len) {
+                    const size = try number(node.reg, parent.address_cells, parent.size_cells);
+                    self.partitions[self.partition_count] = .{ .base = offset, .len = size };
+                    self.partition_count += 1;
+                }
                 if (std.mem.eql(u8, node.label, "river-fsbl")) fsbl = offset;
                 if (std.mem.eql(u8, node.label, "river-firmware")) self.firmware_offset = offset;
                 continue;
@@ -221,6 +254,10 @@ fn add(self: *Board, node: Node, parent: Node) Error!void {
         .ctrl_proto
     else if (node.is("harbor,reset-controller"))
         .reset
+    else if (node.is("harbor,display"))
+        .display
+    else if (node.is("harbor,spi-flash-port"))
+        .flash_port
     else
         null;
 
@@ -249,6 +286,11 @@ fn add(self: *Board, node: Node, parent: Node) Error!void {
             if (node.reg_shift > 3) return error.BadWindow;
             entry.shift = @intCast(node.reg_shift);
             if (len < @as(u64, device.Uart16550.len) << entry.shift) return error.BadWindow;
+        },
+        .flash_port => if (len != device.FlashPort.len) return error.BadWindow,
+        .display => {
+            if (len != device.ScanoutDisplay.len) return error.BadWindow;
+            self.screen = node.screen;
         },
         .maskrom, .flash, .sram, .spd_info => {},
     }

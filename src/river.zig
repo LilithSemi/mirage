@@ -56,6 +56,8 @@ uart: device.Uart16550,
 sdio: device.Sdio,
 ctrl_proto: device.CtrlProto,
 reset: device.ResetController,
+display: device.ScanoutDisplay,
+flash_port: device.FlashPort,
 /// How often the guest has reset the machine.
 restarts: u32,
 spd_bytes: [Board.spd_info_len]u8,
@@ -124,6 +126,9 @@ pub fn create(gpa: std.mem.Allocator, blob: []const u8, media: Media, sink: *std
     self.flash = .{ .store = flash_bytes };
     self.plic = .{ .sources = layout.plic_sources, .contexts = 2 };
     self.uart = .{ .sink = sink, .shift = if (layout.find(.uart)) |one| one.shift else 0 };
+    self.display = .{ .mode = layout.screen };
+    self.flash_port = .{ .flash = flash_bytes, .partition_count = layout.partition_count };
+    @memcpy(self.flash_port.partitions[0..layout.partition_count], layout.partitions[0..layout.partition_count]);
     self.reset = .{};
     self.restarts = 0;
     self.ctrl_proto = .{};
@@ -169,6 +174,8 @@ pub fn create(gpa: std.mem.Allocator, blob: []const u8, media: Media, sink: *std
             .ctrl_proto => self.ctrl_proto.device(base),
             .spd_info => self.spd_info.device(base),
             .reset => self.reset.device(base),
+            .display => self.display.device(base),
+            .flash_port => self.flash_port.device(base),
             .plic => self.plic.device(base),
             .uart => wide: {
                 self.addService(self.uart.service(entry.irq));
@@ -328,6 +335,11 @@ fn restart(self: *Machine) void {
     const said = self.uart.said;
     self.uart = .{ .sink = sink, .shift = self.uart.shift, .watch = watch, .said = said };
     self.sdio = .{ .blocks = self.sdio.blocks, .image = self.card_bytes, .memory = &self.memory };
+    self.display = .{ .mode = self.layout.screen };
+    // A reset is the only thing that unlocks a partition.
+    self.flash_port.lock_mask = 0;
+    self.flash_port.claimed = false;
+    self.flash_port.status = 0;
     self.reset.take();
     self.restarts += 1;
 }
