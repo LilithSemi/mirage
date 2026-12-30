@@ -1,5 +1,5 @@
 //! The machine of a guest whose harts are on a card, as its device tree describes it. It has
-//! memory, a PLIC with one supervisor context for each hart, and virtio devices.
+//! memory, a PLIC with a supervisor context for each hart, and virtio devices.
 
 const std = @import("std");
 const dtree = @import("dtree");
@@ -16,15 +16,21 @@ const number = Board.number;
 pub const max_virtio = 8;
 const max_skipped = 16;
 const max_depth = 8;
+const max_harts = 4;
 const supervisor_external = 9;
+const machine_external = 11;
 
 pub const Virtio = struct { window: Window, irq: u32 };
 
 ram: Window,
 plic: Window,
 sources: u32,
-/// The PLIC context of a hart is its place in `interrupts-extended`.
 harts: u32,
+/// The PLIC contexts, each at its place in `interrupts-extended`. A tree may list the machine
+/// mode ones too.
+contexts: u32,
+/// The supervisor context of each hart.
+supervisor: [max_harts]u32,
 /// In the order of the tree.
 virtio: [max_virtio]Virtio,
 virtio_count: usize,
@@ -71,6 +77,8 @@ pub fn parse(blob: []const u8) Error!Tile {
         .plic = .{ .base = 0, .len = 0 },
         .sources = 0,
         .harts = 0,
+        .contexts = 0,
+        .supervisor = @splat(0),
         .virtio = undefined,
         .virtio_count = 0,
         .skipped = undefined,
@@ -145,15 +153,22 @@ fn add(self: *Tile, node: Node, parent: Node) Error!void {
     if (node.is("sifive,plic-1.0.0")) {
         self.plic = try window(node, parent);
         if (self.plic.len != device.Plic.len) return error.BadWindow;
-        if (node.ndev >= device.Plic.max_sources) return error.BadInterrupt;
-        self.sources = node.ndev;
+        // Only the virtio devices raise a source here, so the higher ones of a real tree are
+        // never pending.
+        self.sources = @min(node.ndev, device.Plic.max_sources - 1);
         // Each context is a phandle and an interrupt number.
         const count = node.extended.len / 8;
-        if (node.extended.len % 8 != 0 or count == 0 or count > device.Plic.max_contexts) return error.BadContexts;
+        if (node.extended.len % 8 != 0 or count > device.Plic.max_contexts) return error.BadContexts;
+        self.contexts = @intCast(count);
+        self.harts = 0;
         for (0..count) |index| {
-            if (cell(node.extended, index * 2 + 1) != supervisor_external) return error.BadContexts;
+            const cause = cell(node.extended, index * 2 + 1);
+            if (cause == machine_external) continue;
+            if (cause != supervisor_external or self.harts == max_harts) return error.BadContexts;
+            self.supervisor[self.harts] = @intCast(index);
+            self.harts += 1;
         }
-        self.harts = @intCast(count);
+        if (self.harts == 0) return error.BadContexts;
     } else if (node.is("virtio,mmio")) {
         if (self.virtio_count == max_virtio) return error.TooManyDevices;
         const at = try window(node, parent);
@@ -221,6 +236,34 @@ test "a tree gives the memory, a context for each hart and the virtio windows" {
     try testing.expectEqual(@as(u32, 8), tile.sources);
     try testing.expectEqual(@as(usize, 1), tile.virtio_count);
     try testing.expectEqual(@as(u64, 0x1000_1000), tile.virtio[0].window.base);
+}
+
+test "a tree with machine contexts too gives the supervisor context of each hart" {
+    var tree = dtree.Builder.init(testing.allocator());
+    defer tree.deinit();
+    try tree.beginNode("");
+    try tree.propU32("#address-cells", 2);
+    try tree.propU32("#size-cells", 2);
+    try tree.beginNode("memory@400030000000");
+    try tree.propString("device_type", "memory");
+    try tree.propCells("reg", &.{ 0x4000, 0x3000_0000, 0, 0xd000_0000 });
+    try tree.endNode();
+    try tree.beginNode("plic@c000000");
+    try tree.propString("compatible", "sifive,plic-1.0.0");
+    try tree.propCells("reg", &.{ 0, 0x0c00_0000, 0, 0x400_0000 });
+    try tree.propU32("riscv,ndev", 128);
+    try tree.propCells("interrupts-extended", &.{ 1, 11, 1, 9, 2, 11, 2, 9 });
+    try tree.endNode();
+    try tree.endNode();
+    const blob = try tree.finish();
+    defer testing.allocator().free(blob);
+
+    const tile = try parse(blob);
+    try testing.expectEqual(@as(u32, 2), tile.harts);
+    try testing.expectEqual(@as(u32, 4), tile.contexts);
+    try testing.expectEqual(@as(u32, 1), tile.supervisor[0]);
+    try testing.expectEqual(@as(u32, 3), tile.supervisor[1]);
+    try testing.expectEqual(@as(u32, device.Plic.max_sources - 1), tile.sources);
 }
 
 test "a tree that cannot be this machine is refused" {

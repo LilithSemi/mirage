@@ -16,8 +16,8 @@ const Plic = @This();
 pub const max_sources = 32;
 
 /// Contexts that may listen.
-/// A River hart has two, and each of four harts in supervisor mode has one.
-pub const max_contexts = 4;
+/// Four harts with a machine and a supervisor context each.
+pub const max_contexts = 8;
 
 /// The window the device tree gives it.
 pub const len = 0x400_0000;

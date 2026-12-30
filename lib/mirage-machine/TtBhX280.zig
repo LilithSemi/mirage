@@ -81,7 +81,7 @@ pub fn init(self: *Machine, io: std.Io, card: Card, memory: *GuestMemory, blob: 
         .tree = tree,
         .tile = .{ .card = card },
         .memory = memory,
-        .plic = .{ .sources = tree.sources, .contexts = tree.harts },
+        .plic = .{ .sources = tree.sources, .contexts = tree.contexts },
         .devices = undefined,
         .bus = undefined,
         .services = undefined,
@@ -271,7 +271,8 @@ fn plicOf(ctx: *anyopaque) *device.Plic {
 }
 
 fn signalled(ctx: *anyopaque, cpu: u32) bool {
-    return plicOf(ctx).signalled(cpu);
+    const self: *Machine = @ptrCast(@alignCast(ctx));
+    return self.plic.signalled(self.tree.supervisor[cpu]);
 }
 
 fn raise(ctx: *anyopaque, intid: u32) void {
