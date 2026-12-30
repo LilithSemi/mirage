@@ -292,6 +292,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "mirage-tt", .module = tt.? },
         .{ .name = "tenstorrent-mailbox", .module = tenstorrent.?.module("tenstorrent-mailbox") },
         .{ .name = "dtree", .module = dtree },
+        .{ .name = "tenstorrent", .module = tenstorrent.?.module("tenstorrent") },
     }) catch @panic("OOM") else &.{};
     const machines: ?*std.Build.Module = if (has_os) b.addModule("mirage-machine", .{
         .root_source_file = b.path("lib/mirage-machine.zig"),
@@ -323,8 +324,6 @@ pub fn build(b: *std.Build) void {
                     .{ .name = "mirage-jit", .module = jit.? },
                     .{ .name = "mirage-river", .module = river.? },
                     .{ .name = "mirage-machine", .module = machines.? },
-                    .{ .name = "tenstorrent", .module = tenstorrent.?.module("tenstorrent") },
-                    .{ .name = "tenstorrent-mailbox", .module = tenstorrent.?.module("tenstorrent-mailbox") },
                 },
             }),
         });

@@ -1,7 +1,8 @@
 //! A guest on the four X280 harts of a Blackhole L2CPU tile. Its devices are here, and firmware on
 //! the harts passes each access to them through the mailbox of the tile.
 //!
-//! Who owns the card gives the mailbox and the guest memory, and starts the firmware.
+//! Who owns the card gives the mailbox and the guest memory, and starts the firmware. `Runner` does
+//! that for a real one.
 
 const std = @import("std");
 const core = @import("mirage-core");
@@ -17,6 +18,8 @@ const Box = mailbox.Mailbox;
 const Machine = @This();
 
 pub const Card = Backend.Card;
+/// The machine on a real card.
+pub const Runner = @import("TtBhX280/Runner.zig");
 
 /// The devices of the guest. Each takes the next virtio window of the tree, in this order.
 pub const Devices = struct {
