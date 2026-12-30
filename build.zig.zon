@@ -15,6 +15,10 @@
             .url = "git+https://git.lilithsemi.com/LilithSemi/vulcan#0ef9c0f86b90054196a34335fecfc5ab5cc3b793",
             .hash = "vulcan-0.0.0-d6EfZDhY5wBv4vtJURtcvNyoigJbsfhVmsVG8_VWY0MY",
         },
+        .tenstorrent = .{
+            .url = "git+https://git.lilithsemi.com/LilithSemi/tenstorrent.zig.git#98f8e02441295d6061e609081324c7b533ceb000",
+            .hash = "tenstorrent-0.1.0-AGBLbBx4AwCIAmlD7mVqRW2VKzhuD5K1GDsfkbR5ycv7",
+        },
     },
     .paths = .{""},
     .fingerprint = 0xecd09ace8d31239,

@@ -270,6 +270,16 @@ pub fn build(b: *std.Build) void {
         });
     } else null;
 
+    // A guest on the cores of a Tenstorrent card. The mailbox it shares with them comes from the
+    // library that drives the card.
+    if (has_os) {
+        const tenstorrent = b.dependency("tenstorrent", .{ .target = target, .optimize = optimize });
+        _ = add.lib("mirage-tt", &.{
+            .{ .name = "mirage-backend", .module = backend },
+            .{ .name = "tenstorrent-mailbox", .module = tenstorrent.module("tenstorrent-mailbox") },
+        });
+    }
+
     // Whole machines, for a program that boots a guest on one without the runner.
     const machine_imports: []const std.Build.Module.Import = if (has_os) b.allocator.dupe(std.Build.Module.Import, &.{
         .{ .name = "mirage-core", .module = core },
