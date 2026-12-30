@@ -270,6 +270,22 @@ pub fn build(b: *std.Build) void {
         });
     } else null;
 
+    // Whole machines, for a program that boots a guest on one without the runner.
+    const machine_imports: []const std.Build.Module.Import = if (has_os) b.allocator.dupe(std.Build.Module.Import, &.{
+        .{ .name = "mirage-core", .module = core },
+        .{ .name = "mirage-device", .module = device },
+        .{ .name = "mirage-riscv64", .module = riscv64 },
+        .{ .name = "mirage-river", .module = river.? },
+        .{ .name = "mirage-jit", .module = jit.? },
+        .{ .name = "mirage-memory", .module = memory },
+    }) catch @panic("OOM") else &.{};
+    const machines: ?*std.Build.Module = if (has_os) b.addModule("mirage-machine", .{
+        .root_source_file = b.path("lib/mirage-machine.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = machine_imports,
+    }) else null;
+
     if (has_os) {
         const mirage = b.addExecutable(.{
             .name = "mirage",
@@ -292,6 +308,7 @@ pub fn build(b: *std.Build) void {
                     .{ .name = "mirage-fs", .module = filesystem },
                     .{ .name = "mirage-jit", .module = jit.? },
                     .{ .name = "mirage-river", .module = river.? },
+                    .{ .name = "mirage-machine", .module = machines.? },
                 },
             }),
         });
@@ -321,18 +338,13 @@ pub fn build(b: *std.Build) void {
         const river_tests = b.addTest(.{
             .name = "river",
             .root_module = b.createModule(.{
-                .root_source_file = b.path("src/river.zig"),
+                .root_source_file = b.path("lib/mirage-machine.zig"),
                 .target = target,
                 .optimize = optimize,
-                .imports = &.{
-                    .{ .name = "mirage-core", .module = core },
-                    .{ .name = "mirage-device", .module = device },
-                    .{ .name = "mirage-riscv64", .module = riscv64 },
-                    .{ .name = "mirage-river", .module = river.? },
-                    .{ .name = "mirage-jit", .module = jit.? },
-                    .{ .name = "mirage-memory", .module = memory },
-                    .{ .name = "river-options", .module = river_options.createModule() },
-                },
+                .imports = std.mem.concat(b.allocator, std.Build.Module.Import, &.{
+                    machine_imports,
+                    &.{.{ .name = "river-options", .module = river_options.createModule() }},
+                }) catch @panic("OOM"),
             }),
         });
         const run_river_tests = b.addRunArtifact(river_tests);
