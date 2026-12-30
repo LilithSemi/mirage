@@ -36,6 +36,8 @@ pub const status_unsupported: u8 = 2;
 const device_id = 2;
 /// `VIRTIO_F_VERSION_1`. A modern driver refuses a device that does not offer it.
 const feature_version_1: u64 = 1 << 32;
+/// `VIRTIO_BLK_F_FLUSH`. A driver that sees it asks for its writes to be put on the disk.
+const feature_flush: u64 = 1 << 9;
 
 const header_size = 16;
 
@@ -48,12 +50,20 @@ queues: [1]Queue,
 storage: []u8,
 /// The capacity in sectors, little endian, as the configuration space holds it.
 config: [8]u8,
+/// Puts the storage where it stays. Null for storage that has no such place.
+flush: ?Flush = null,
+
+pub const Flush = struct {
+    ctx: *anyopaque,
+    run: *const fn (ctx: *anyopaque) bool,
+};
 
 /// Initialised in place, never returned by value. The transport points at `config`
 /// inside this same struct, and a value that is copied leaves that pointer aimed at
 /// wherever the old copy used to be.
 pub fn init(self: *Block, storage: []u8) void {
     self.storage = storage;
+    self.flush = null;
     std.mem.writeInt(u64, &self.config, storage.len / sector_size, .little);
     self.queues = .{.{ .size = 0, .descriptor = 0, .available = 0, .used = 0 }};
     self.transport = .{
@@ -62,6 +72,12 @@ pub fn init(self: *Block, storage: []u8) void {
         .config = &self.config,
         .queues = &self.queues,
     };
+}
+
+/// Say where a flush goes, before the guest starts.
+pub fn onFlush(self: *Block, flush: Flush) void {
+    self.flush = flush;
+    self.transport.device_features |= feature_flush;
 }
 
 pub fn device(self: *Block, at: u64) Bus.Device {
@@ -123,7 +139,12 @@ pub fn serve(self: *Block, memory: *GuestMemory) Error!u32 {
             if (result) |count| {
                 if (segment.writable) written += count;
             } else {
-                status = if (kind == kind_flush) status_ok else status_unsupported;
+                status = if (kind != kind_flush)
+                    status_unsupported
+                else if (self.flush) |one|
+                    (if (one.run(one.ctx)) status_ok else status_io_error)
+                else
+                    status_ok;
             }
         }
 

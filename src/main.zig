@@ -9,6 +9,10 @@ const image = @import("mirage-image");
 const netmod = @import("mirage-net");
 const sessionmod = @import("mirage-session");
 const Options = @import("Options.zig");
+
+test {
+    _ = @import("Disk.zig");
+}
 const GuestMemory = @import("mirage-memory").GuestMemory;
 const attest = @import("mirage-attest");
 const Manifest = attest.Manifest;

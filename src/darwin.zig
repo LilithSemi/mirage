@@ -19,6 +19,7 @@ const sessionmod = @import("mirage-session");
 const fsmod = @import("mirage-fs");
 const jit = @import("mirage-jit");
 const Options = @import("Options.zig");
+const Disk = @import("Disk.zig");
 const river_machine = @import("river.zig");
 const GuestMemory = @import("mirage-memory").GuestMemory;
 const attest = @import("mirage-attest");
@@ -271,8 +272,10 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []cons
 
     const initrd = if (options.initrd) |path| try cwd.readFileAlloc(io, path, gpa, file_limit) else null;
     defer if (initrd) |bytes| gpa.free(bytes);
-    const disk = if (options.disk) |path| try cwd.readFileAlloc(io, path, gpa, file_limit) else null;
-    defer if (disk) |bytes| gpa.free(bytes);
+    var disk_file: ?Disk = null;
+    defer if (disk_file) |*one| one.close();
+    if (options.disk) |path| disk_file = try Disk.openOrSay(io, path, 1, say) orelse return;
+    const disk: ?[]u8 = if (disk_file) |one| one.bytes else null;
 
     // Said here rather than ignored: a guest started with a network it does not have reads as a
     // guest whose network is broken. Nothing answers to a tap on this system without a kernel
@@ -365,6 +368,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []cons
 
     var block: device.virtio.Block = undefined;
     if (disk) |bytes| block.init(bytes);
+    if (disk_file) |*one| block.onFlush(.{ .ctx = one, .run = Disk.flush });
 
     var ports: [2]u32 = undefined;
     var channel: device.virtio.Vsock = undefined;

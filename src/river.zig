@@ -4,13 +4,12 @@ const std = @import("std");
 const device = @import("mirage-device");
 const Machine = @import("mirage-machine").river;
 const Options = @import("Options.zig");
+const Disk = @import("Disk.zig");
 
 const Media = Machine.Media;
 const Watcher = Machine.Watcher;
 
 const file_limit: std.Io.Limit = .limited(1 << 30);
-/// A card image holds a whole operating system.
-const card_limit: std.Io.Limit = .limited(1 << 33);
 
 /// `mirage run --machine river`. Whatever the guest prints goes to `out` and what this program has
 /// to say goes to `say`.
@@ -26,7 +25,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, say: *std.Io
 
     const spi = options.asked("spi-nor") orelse Options.Device{};
     const reader = options.asked("sdhci") orelse Options.Device{};
-    var loaded: [4]?[]u8 = @splat(null);
+    var loaded: [3]?[]u8 = @splat(null);
     defer for (loaded) |one| if (one) |bytes| gpa.free(bytes);
     const keys = [_][]const u8{ "image", "fsbl", "firmware" };
     for (keys, 0..) |key, index| {
@@ -36,13 +35,12 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, say: *std.Io
             return;
         };
     }
+    var card: ?Disk = null;
+    defer if (card) |*one| one.close();
     if (options.disk orelse reader.get("image")) |path| {
-        loaded[3] = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, card_limit) catch |err| {
-            try say.print("cannot read {s}: {t}\n", .{ path, err });
-            return;
-        };
+        card = try Disk.openOrSay(io, path, Machine.card_unit, say) orelse return;
     }
-    const media: Media = .{ .image = loaded[0], .fsbl = loaded[1], .firmware = loaded[2], .card = loaded[3] };
+    const media: Media = .{ .image = loaded[0], .fsbl = loaded[1], .firmware = loaded[2], .card = if (card) |one| one.bytes else null };
 
     const machine = Machine.create(gpa, blob, media, out) catch |err| {
         try say.print("the board cannot be filled: {t}\n", .{err});

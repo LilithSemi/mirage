@@ -11,6 +11,7 @@ const sessionmod = @import("mirage-session");
 const fsmod = @import("mirage-fs");
 const jit = @import("mirage-jit");
 const Options = @import("Options.zig");
+const Disk = @import("Disk.zig");
 const river_machine = @import("river.zig");
 const tt_machine = @import("tt.zig");
 const Trace = @import("Trace.zig");
@@ -435,11 +436,10 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []cons
         null;
     defer if (initrd) |bytes| gpa.free(bytes);
 
-    const disk = if (options.disk) |path|
-        try cwd.readFileAlloc(io, path, gpa, file_limit)
-    else
-        null;
-    defer if (disk) |bytes| gpa.free(bytes);
+    var disk_file: ?Disk = null;
+    defer if (disk_file) |*one| one.close();
+    if (options.disk) |path| disk_file = try Disk.openOrSay(io, path, 1, say) orelse return;
+    const disk: ?[]u8 = if (disk_file) |one| one.bytes else null;
 
     const create_machine = if (comptime @import("builtin").cpu.arch == .x86_64)
         if (options.sev_es)
@@ -685,6 +685,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []cons
 
     var block: device.virtio.Block = undefined;
     if (disk) |bytes| block.init(bytes);
+    if (disk_file) |*one| block.onFlush(.{ .ctx = one, .run = Disk.flush });
 
     // A session listens on a second port as well, the one a guest opens a stream to when it wants to
     // be connected somewhere. A guest with no session never opens it and is not told it is there.

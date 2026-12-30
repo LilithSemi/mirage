@@ -10,6 +10,7 @@ const fsmod = @import("mirage-fs");
 const Machine = @import("mirage-machine").tt_bh_x280;
 const GuestMemory = @import("mirage-memory").GuestMemory;
 const Options = @import("Options.zig");
+const Disk = @import("Disk.zig");
 const Console = @import("river.zig").Console;
 const host = @import("host.zig");
 
@@ -32,8 +33,9 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, say: *std.Io
     defer gpa.free(blob);
     const firmware = try cwd.readFileAlloc(io, options.firmware.?, gpa, file_limit);
     defer gpa.free(firmware);
-    const disk: ?[]u8 = if (options.disk) |path| try cwd.readFileAlloc(io, path, gpa, file_limit) else null;
-    defer if (disk) |bytes| gpa.free(bytes);
+    var disk: ?Disk = null;
+    defer if (disk) |*one| one.close();
+    if (options.disk) |path| disk = try Disk.openOrSay(io, path, 1, say) orelse std.process.exit(1);
 
     var offered: ?fsmod.Export = null;
     defer if (offered) |*one| one.deinit();
@@ -87,8 +89,9 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, say: *std.Io
         var net: device.virtio.Net = undefined;
         var share: device.virtio.Fs = undefined;
         var devices: Machine.Devices = .{};
-        if (disk) |bytes| {
-            block.init(bytes);
+        if (disk) |*one| {
+            block.init(one.bytes);
+            block.onFlush(.{ .ctx = one, .run = Disk.flush });
             devices.block = &block;
         }
         if (options.nat) {

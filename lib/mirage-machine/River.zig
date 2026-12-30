@@ -23,8 +23,9 @@ pub const Media = struct {
     fsbl: ?[]const u8 = null,
     /// Goes at the `river-firmware` partition.
     firmware: ?[]const u8 = null,
-    /// The raw card in the reader. The board pads it with zeros to a whole number of 512 KiB.
-    card: ?[]const u8 = null,
+    /// The raw card in the reader. A card of a whole number of `card_unit` is used where it is, so
+    /// it holds what the guest writes. A shorter one is copied and padded with zeros.
+    card: ?[]u8 = null,
 };
 
 pub const Error = error{
@@ -45,6 +46,7 @@ flash_bytes: []u8,
 rom_bytes: []u8,
 sram_bytes: []u8,
 card_bytes: []u8,
+card_owned: bool,
 rom: device.Store,
 sram: device.Store,
 ram_store: device.Store,
@@ -75,7 +77,7 @@ jit: Jit,
 
 /// The card reader counts a card in units of 1024 blocks, so a card image is padded to that.
 const card_block = 512;
-const card_unit = 1024 * card_block;
+pub const card_unit = 1024 * card_block;
 
 /// The machine is built in place on the heap, because the clock holds the address of the hart and
 /// the hart holds the address of the bus. Neither may move afterwards.
@@ -103,11 +105,14 @@ pub fn create(gpa: std.mem.Allocator, blob: []const u8, media: Media, sink: *std
     errdefer gpa.free(sram_bytes);
     @memset(sram_bytes, 0);
     const card_len = if (media.card) |bytes| std.mem.alignForward(usize, bytes.len, card_unit) else 0;
-    const card_bytes = try gpa.alloc(u8, card_len);
-    errdefer gpa.free(card_bytes);
-    @memset(card_bytes, 0);
+    const in_place = if (media.card) |bytes| bytes.len == card_len else false;
+    const card_bytes = if (in_place) media.card.? else try gpa.alloc(u8, card_len);
+    errdefer if (!in_place) gpa.free(card_bytes);
+    if (!in_place) {
+        @memset(card_bytes, 0);
+        if (media.card) |bytes| @memcpy(card_bytes[0..bytes.len], bytes);
+    }
 
-    if (media.card) |bytes| @memcpy(card_bytes[0..bytes.len], bytes);
     if (media.image) |bytes| @memcpy(flash_bytes[0..bytes.len], bytes);
     if (media.fsbl) |bytes| @memcpy(flash_bytes[layout.fsbl_offset..][0..bytes.len], bytes);
     if (media.firmware) |bytes| @memcpy(flash_bytes[layout.firmware_offset.?..][0..bytes.len], bytes);
@@ -119,6 +124,7 @@ pub fn create(gpa: std.mem.Allocator, blob: []const u8, media: Media, sink: *std
     self.rom_bytes = rom_bytes;
     self.sram_bytes = sram_bytes;
     self.card_bytes = card_bytes;
+    self.card_owned = !in_place;
     self.rom = .{ .bytes = rom_bytes, .writable = false };
     self.sram = .{ .bytes = sram_bytes, .writable = true };
     self.ram_store = .{ .bytes = ram, .writable = true };
@@ -227,7 +233,7 @@ pub fn destroy(self: *Machine) void {
     gpa.free(self.flash_bytes);
     gpa.free(self.rom_bytes);
     gpa.free(self.sram_bytes);
-    gpa.free(self.card_bytes);
+    if (self.card_owned) gpa.free(self.card_bytes);
     gpa.destroy(self);
 }
 
@@ -524,10 +530,11 @@ test "a store from the hart reaches the card reader without a trap" {
 
 test "the card reader answers its whole window and sees a card only when one is given" {
     var sink: std.Io.Writer.Allocating = .init(testing.allocator);
+    var short = "abc".*;
     defer sink.deinit();
     const empty = try testMachine(.{}, .{}, &sink.writer);
     defer empty.destroy();
-    const full = try testMachine(.{}, .{ .card = "abc" }, &sink.writer);
+    const full = try testMachine(.{}, .{ .card = &short }, &sink.writer);
     defer full.destroy();
 
     const status = sdhci_window.base + device.Sdio.reg.status;
@@ -772,7 +779,8 @@ test "a board's memory is as large as its tree says" {
 
 test "a card with no reader for it is refused" {
     var sink: std.Io.Writer.Discarding = .init(&.{});
-    try testing.expectError(error.NoCardReader, testMachine(.{ .sdhci = false }, .{ .card = "abc" }, &sink.writer));
+    var short = "abc".*;
+    try testing.expectError(error.NoCardReader, testMachine(.{ .sdhci = false }, .{ .card = &short }, &sink.writer));
     const machine = try testMachine(.{ .sdhci = false }, .{}, &sink.writer);
     machine.destroy();
 }

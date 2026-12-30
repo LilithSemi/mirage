@@ -17,7 +17,7 @@ pub const usage =
     \\run options:
     \\  --kernel <path>       the kernel image, required
     \\  --initrd <path>       an initial filesystem
-    \\  --disk <path>         a disk for the guest to see
+    \\  --disk <path>         a disk for the guest, which keeps what the guest writes to it
     \\  --cmdline <string>    the kernel command line
     \\  --memory <megabytes>  guest memory, 512 by default
     \\  --exits <count>       give up after this many exits
