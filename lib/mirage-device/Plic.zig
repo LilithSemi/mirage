@@ -15,8 +15,9 @@ const Plic = @This();
 /// covers them, which is what keeps the pending and enable sets to a single word each.
 pub const max_sources = 32;
 
-/// Contexts that may listen. A Delta board uses two of them for its one hart.
-pub const max_contexts = 2;
+/// Contexts that may listen.
+/// A River hart has two, and each of four harts in supervisor mode has one.
+pub const max_contexts = 4;
 
 /// The window the device tree gives it.
 pub const len = 0x400_0000;
@@ -171,6 +172,19 @@ const supervisor = 1;
 
 fn board() Plic {
     return .{ .sources = 5, .contexts = 2 };
+}
+
+test "each of four harts hears only the source it listens for" {
+    var plic: Plic = .{ .sources = 5, .contexts = 4 };
+    var devices = [_]Bus.Device{plic.device(0x400_0000)};
+    var bus: Bus = .{ .devices = &devices };
+    const at = 0x400_0000;
+
+    bus.write(at + reg.priority(1), .word, 1);
+    bus.write(at + reg.enable(3), .word, 1 << 1);
+    plic.raise(1);
+    for (0..3) |context| try std.testing.expect(!plic.signalled(@intCast(context)));
+    try testing.expectEqual(@as(u64, 1), bus.read(at + reg.claim(3), .word));
 }
 
 test "a context takes nothing until it is listening for the source" {
