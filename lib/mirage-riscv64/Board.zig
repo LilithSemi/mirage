@@ -7,7 +7,24 @@ const testing = @import("mirage-testing");
 
 const Board = @This();
 
-pub const Kind = enum { maskrom, flash, sram, clint, plic, uart, sdhci, ctrl_proto, spd_info, reset, display, flash_port };
+pub const Kind = enum {
+    maskrom,
+    flash,
+    sram,
+    clint,
+    plic,
+    aplic_machine,
+    aplic_supervisor,
+    imsic_machine,
+    imsic_supervisor,
+    uart,
+    sdhci,
+    ctrl_proto,
+    spd_info,
+    reset,
+    display,
+    flash_port,
+};
 
 pub const Window = struct {
     base: u64,
@@ -35,7 +52,12 @@ count: usize,
 /// Devices of the tree with no model here. The names point into the blob.
 skipped: [max_skipped][]const u8,
 skipped_count: usize,
-plic_sources: u32,
+/// The interrupt sources of the PLIC or of the APLIC.
+sources: u32,
+/// The board has an APLIC and an IMSIC in place of a PLIC.
+aia: bool,
+/// The hart has the Ssaia CSRs.
+ssaia: bool,
 /// Where the first stage and the firmware start in the flash.
 fsbl_offset: u64,
 firmware_offset: ?u64,
@@ -53,6 +75,7 @@ pub const Error = error{
     NoFlash,
     NoClint,
     NoPlic,
+    NoSsaia,
     NoFsbl,
     BadContexts,
     BadInterrupt,
@@ -74,11 +97,21 @@ const Node = struct {
     spd_base: []const u8 = "",
     spd_size: u32 = 0,
     ndev: u32 = 0,
+    num_ids: u32 = 0,
+    num_sources: u32 = 0,
+    extensions: []const u8 = "",
+    children: bool = false,
     screen: device.ScanoutDisplay.Mode = .{},
 
     fn is(self: Node, name: []const u8) bool {
         var each = std.mem.splitScalar(u8, self.compatible, 0);
         while (each.next()) |one| if (std.mem.eql(u8, one, name)) return true;
+        return false;
+    }
+
+    fn has(self: Node, extension: []const u8) bool {
+        var each = std.mem.splitScalar(u8, self.extensions, 0);
+        while (each.next()) |one| if (std.mem.eql(u8, one, extension)) return true;
         return false;
     }
 };
@@ -133,7 +166,9 @@ pub fn parse(blob: []const u8) Error!Board {
         .count = 0,
         .skipped = undefined,
         .skipped_count = 0,
-        .plic_sources = 0,
+        .sources = 0,
+        .aia = false,
+        .ssaia = false,
         .fsbl_offset = 0,
         .firmware_offset = null,
         .model = "",
@@ -180,6 +215,14 @@ pub fn parse(blob: []const u8) Error!Board {
                 if (cell(prop.value, 0)) |value| screenProp(&node.screen, prop.name["harbor,".len..], value);
             } else if (std.mem.eql(u8, prop.name, "riscv,ndev")) {
                 node.ndev = cell(prop.value, 0) orelse return error.BadTree;
+            } else if (std.mem.eql(u8, prop.name, "riscv,num-ids")) {
+                node.num_ids = cell(prop.value, 0) orelse return error.BadTree;
+            } else if (std.mem.eql(u8, prop.name, "riscv,num-sources")) {
+                node.num_sources = cell(prop.value, 0) orelse return error.BadTree;
+            } else if (std.mem.eql(u8, prop.name, "riscv,children")) {
+                node.children = true;
+            } else if (std.mem.eql(u8, prop.name, "riscv,isa-extensions")) {
+                node.extensions = prop.value;
             }
         },
         .end => {
@@ -188,6 +231,10 @@ pub fn parse(blob: []const u8) Error!Board {
             if (depth == 0) continue;
             const node = stack[depth];
             const parent = stack[depth - 1];
+            if (std.mem.eql(u8, node.device_type, "cpu")) {
+                if (node.has("ssaia")) self.ssaia = true;
+                continue;
+            }
             if (node.reg.len == 0) continue;
 
             if (depth >= 2 and stack[depth - 2].is("jedec,spi-nor")) {
@@ -220,13 +267,22 @@ pub fn parse(blob: []const u8) Error!Board {
     if (self.ram.len == 0) return error.NoMemory;
     const flash = self.find(.flash) orelse return error.NoFlash;
     if (self.find(.clint) == null) return error.NoClint;
-    if (self.find(.plic) == null) return error.NoPlic;
+    var aia: u32 = 0;
+    for ([_]Kind{ .aplic_machine, .aplic_supervisor, .imsic_machine, .imsic_supervisor }) |kind| {
+        if (self.find(kind) != null) aia += 1;
+    }
+    self.aia = aia != 0;
+    if (self.aia) {
+        // Half of the set, or a controller of each kind, is no board.
+        if (aia != 4 or self.find(.plic) != null) return error.BadTree;
+        if (!self.ssaia) return error.NoSsaia;
+    } else if (self.find(.plic) == null) return error.NoPlic;
     self.fsbl_offset = fsbl orelse return error.NoFsbl;
     if (self.fsbl_offset >= flash.window.len) return error.BadWindow;
     if (self.firmware_offset) |offset| if (offset >= flash.window.len) return error.BadWindow;
 
     for (self.entries[0..self.count], 0..) |one, index| {
-        if (one.irq > self.plic_sources) return error.BadInterrupt;
+        if (one.irq > self.sources) return error.BadInterrupt;
         if (one.window.overlaps(self.ram)) return error.BadWindow;
         for (self.entries[index + 1 .. self.count]) |other| {
             if (one.window.overlaps(other.window)) return error.BadWindow;
@@ -246,6 +302,10 @@ fn add(self: *Board, node: Node, parent: Node) Error!void {
         .clint
     else if (node.is("sifive,plic-1.0.0"))
         .plic
+    else if (node.is("riscv,aplic"))
+        if (node.children) .aplic_machine else .aplic_supervisor
+    else if (node.is("riscv,imsics"))
+        try imsicLevel(node)
     else if (node.is("ns16550a"))
         .uart
     else if (node.is("harbor,sdhci"))
@@ -275,12 +335,23 @@ fn add(self: *Board, node: Node, parent: Node) Error!void {
         .plic => {
             if (len != device.Plic.len) return error.BadWindow;
             if (node.ndev >= device.Plic.max_sources) return error.BadInterrupt;
-            self.plic_sources = node.ndev;
+            self.sources = node.ndev;
             // Each context is a phandle and an interrupt number.
             if (node.extended.len != contexts.len * 8) return error.BadContexts;
             for (contexts, 0..) |want, index| {
                 if (cell(node.extended, index * 2 + 1) != want) return error.BadContexts;
             }
+        },
+        .aplic_machine, .aplic_supervisor => {
+            if (len != device.Aplic.len) return error.BadWindow;
+            if (node.num_sources == 0 or node.num_sources >= device.Aplic.max_sources) return error.BadInterrupt;
+            // The two domains count the same wires.
+            if (self.sources != 0 and self.sources != node.num_sources) return error.BadInterrupt;
+            self.sources = node.num_sources;
+        },
+        .imsic_machine, .imsic_supervisor => {
+            if (len != device.Imsic.len) return error.BadWindow;
+            if (node.num_ids != device.Imsic.max_id) return error.BadInterrupt;
         },
         .uart => {
             if (node.reg_shift > 3) return error.BadWindow;
@@ -295,6 +366,15 @@ fn add(self: *Board, node: Node, parent: Node) Error!void {
         .maskrom, .flash, .sram, .spd_info => {},
     }
     try self.append(entry);
+}
+
+/// Which privilege an IMSIC node serves, from the interrupt it drives.
+fn imsicLevel(node: Node) Error!Kind {
+    return switch (cell(node.extended, 1) orelse return error.BadContexts) {
+        contexts[0] => .imsic_machine,
+        contexts[1] => .imsic_supervisor,
+        else => error.BadContexts,
+    };
 }
 
 fn append(self: *Board, entry: Entry) Error!void {
@@ -325,6 +405,8 @@ pub const Sample = struct {
     sdhci: bool = true,
     swapped_contexts: bool = false,
     reset: bool = false,
+    controller: enum { plic, aia, half_aia } = .plic,
+    ssaia: bool = true,
     /// Adds a device that has no model.
     extra: bool = false,
 };
@@ -344,6 +426,16 @@ pub fn sample(gpa: std.mem.Allocator, options: Sample) ![]u8 {
     try tree.propU32("#address-cells", 1);
     try tree.propU32("#size-cells", 1);
 
+    try tree.beginNode("cpus");
+    try tree.propU32("#address-cells", 1);
+    try tree.propU32("#size-cells", 0);
+    try tree.beginNode("cpu@0");
+    try tree.propString("device_type", "cpu");
+    try tree.propString("riscv,isa-extensions", if (options.ssaia) "ssaia" else "sstc");
+    try tree.propU32("reg", 0);
+    try tree.endNode();
+    try tree.endNode();
+
     try tree.beginNode("memory@80000000");
     try tree.propString("device_type", "memory");
     try tree.propCells("reg", &.{ 0x8000_0000, options.ram });
@@ -360,12 +452,32 @@ pub fn sample(gpa: std.mem.Allocator, options: Sample) ![]u8 {
     try tree.endNode();
     try open(&tree, "clint0@2000000", "riscv,clint0", 0x200_0000, 0x1_0000);
     try tree.endNode();
-    try open(&tree, "plic@4000000", "sifive,plic-1.0.0", 0x400_0000, 0x400_0000);
-    try tree.propU32("riscv,ndev", 5);
-    const first: u32 = if (options.swapped_contexts) 0x9 else 0xb;
-    const second: u32 = if (options.swapped_contexts) 0xb else 0x9;
-    try tree.propCells("interrupts-extended", &.{ 1, first, 1, second });
-    try tree.endNode();
+    if (options.controller == .plic) {
+        try open(&tree, "plic@4000000", "sifive,plic-1.0.0", 0x400_0000, 0x400_0000);
+        try tree.propU32("riscv,ndev", 5);
+        const first: u32 = if (options.swapped_contexts) 0x9 else 0xb;
+        const second: u32 = if (options.swapped_contexts) 0xb else 0x9;
+        try tree.propCells("interrupts-extended", &.{ 1, first, 1, second });
+        try tree.endNode();
+    } else {
+        try open(&tree, "aplic@c004000", "riscv,aplic", 0xc00_4000, 0x4000);
+        try tree.propU32("riscv,num-sources", 8);
+        try tree.endNode();
+        try open(&tree, "aplic@c000000", "riscv,aplic", 0xc00_0000, 0x4000);
+        try tree.propU32("riscv,num-sources", 8);
+        try tree.propU32("riscv,children", 2);
+        try tree.endNode();
+        try open(&tree, "imsics@28000000", "riscv,imsics", 0x2800_0000, 0x1000);
+        try tree.propU32("riscv,num-ids", 63);
+        try tree.propCells("interrupts-extended", &.{ 1, 0x9 });
+        try tree.endNode();
+        if (options.controller == .aia) {
+            try open(&tree, "imsics@24000000", "riscv,imsics", 0x2400_0000, 0x1000);
+            try tree.propU32("riscv,num-ids", 63);
+            try tree.propCells("interrupts-extended", &.{ 1, 0xb });
+            try tree.endNode();
+        }
+    }
     try open(&tree, "ns16550a@10000000", "ns16550a", 0x1000_0000, 0x1000);
     try tree.propU32("interrupts", 1);
     try tree.propU32("reg-shift", 2);
@@ -423,9 +535,22 @@ test "a tree gives the memory, the devices and the flash partitions" {
     try testing.expectEqual(@as(u32, 1), board.find(.uart).?.irq);
     try testing.expectEqual(@as(u2, 2), board.find(.uart).?.shift);
     try testing.expectEqual(@as(u32, 2), board.find(.sdhci).?.irq);
-    try testing.expectEqual(@as(u32, 5), board.plic_sources);
+    try testing.expectEqual(@as(u32, 5), board.sources);
+    try std.testing.expect(!board.aia);
     try testing.expectEqual(@as(u64, 0x30_0000), board.fsbl_offset);
     try testing.expectEqual(@as(?u64, 0x40_0000), board.firmware_offset);
+}
+
+test "a tree with an APLIC and an IMSIC is an AIA board" {
+    const board = try parsed(.{ .controller = .aia });
+    try std.testing.expect(board.aia and board.ssaia);
+    try testing.expectEqual(@as(u32, 8), board.sources);
+    try testing.expectEqual(@as(u64, 0xc00_0000), board.find(.aplic_machine).?.window.base);
+    try testing.expectEqual(@as(u64, 0xc00_4000), board.find(.aplic_supervisor).?.window.base);
+    try testing.expectEqual(@as(u64, 0x2400_0000), board.find(.imsic_machine).?.window.base);
+    try testing.expectEqual(@as(u64, 0x2800_0000), board.find(.imsic_supervisor).?.window.base);
+    try testing.expectError(error.BadTree, parsed(.{ .controller = .half_aia }));
+    try testing.expectError(error.NoSsaia, parsed(.{ .controller = .aia, .ssaia = false }));
 }
 
 test "a device with no model is named" {

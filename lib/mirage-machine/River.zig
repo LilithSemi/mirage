@@ -53,6 +53,10 @@ ram_store: device.Store,
 flash: device.NorFlash,
 clint: device.Clint,
 plic: device.Plic,
+/// An AIA board uses these three in place of the PLIC.
+imsic: device.Imsic,
+aplic: device.Aplic,
+domains: [2]device.Aplic.Window,
 uart: device.Uart16550,
 sdio: device.Sdio,
 ctrl_proto: device.CtrlProto,
@@ -129,7 +133,7 @@ pub fn create(gpa: std.mem.Allocator, blob: []const u8, media: Media, sink: *std
     self.sram = .{ .bytes = sram_bytes, .writable = true };
     self.ram_store = .{ .bytes = ram, .writable = true };
     self.flash = .{ .store = flash_bytes };
-    self.plic = .{ .sources = layout.plic_sources, .contexts = 2 };
+    self.resetControllers();
     self.uart = .{ .sink = sink, .shift = if (layout.find(.uart)) |one| one.shift else 0 };
     self.display = .{ .mode = layout.screen };
     self.flash_port = .{ .flash = flash_bytes, .partition_count = layout.partition_count };
@@ -154,7 +158,7 @@ pub fn create(gpa: std.mem.Allocator, blob: []const u8, media: Media, sink: *std
     self.cpu.hart.ticks = ticks;
     self.clint = .{ .ticks = ticks, .harts = 1 };
     self.cpu.clint = &self.clint;
-    self.cpu.plic = &self.plic;
+    self.wireHart();
 
     self.service_count = 0;
     self.window_count = 0;
@@ -182,6 +186,10 @@ pub fn create(gpa: std.mem.Allocator, blob: []const u8, media: Media, sink: *std
             .display => self.display.device(base),
             .flash_port => self.flash_port.device(base),
             .plic => self.plic.device(base),
+            .aplic_machine => self.domains[0].device(base),
+            .aplic_supervisor => self.domains[1].device(base),
+            .imsic_machine => self.imsic.device(.machine, base),
+            .imsic_supervisor => self.imsic.device(.supervisor, base),
             .uart => wide: {
                 self.addService(self.uart.service(entry.irq));
                 var port = self.uart.device(base);
@@ -208,6 +216,32 @@ pub fn create(gpa: std.mem.Allocator, blob: []const u8, media: Media, sink: *std
     self.cpu.engine = self.jit.engine();
 
     return self;
+}
+
+fn resetControllers(self: *Machine) void {
+    const layout = &self.layout;
+    self.plic = .{ .sources = layout.sources, .contexts = 2 };
+    self.imsic = .{};
+    self.aplic = .{ .sources = layout.sources, .imsic = &self.imsic };
+    if (layout.aia) {
+        self.aplic.machine_files = layout.find(.imsic_machine).?.window.base;
+        self.aplic.supervisor_files = layout.find(.imsic_supervisor).?.window.base;
+    }
+    self.domains = .{
+        .{ .aplic = &self.aplic, .domain = .machine },
+        .{ .aplic = &self.aplic, .domain = .supervisor },
+    };
+}
+
+/// Give the hart and its backend the parts of the controller that the board has.
+fn wireHart(self: *Machine) void {
+    self.cpu.hart.ssaia = self.layout.ssaia;
+    if (self.layout.aia) {
+        self.cpu.imsic = &self.imsic;
+        self.cpu.hart.imsic = &self.imsic;
+    } else {
+        self.cpu.plic = &self.plic;
+    }
 }
 
 fn addWindow(self: *Machine, window: Jit.Window) void {
@@ -255,26 +289,34 @@ fn fitFlash(flash: Media, layout: *const Board) Error!void {
     }
 }
 
-fn plicOf(ctx: *anyopaque) *device.Plic {
+fn machineOf(ctx: *anyopaque) *Machine {
     return @ptrCast(@alignCast(ctx));
 }
 
 fn signalled(ctx: *anyopaque, cpu: u32) bool {
     _ = cpu;
-    return plicOf(ctx).signalled(river.River.machine_context);
+    const self = machineOf(ctx);
+    if (self.layout.aia) return self.imsic.machine.line() or self.imsic.supervisor.line();
+    return self.plic.signalled(river.River.machine_context);
+}
+
+fn setLine(ctx: *anyopaque, intid: u32, level: bool) void {
+    const self = machineOf(ctx);
+    if (self.layout.aia) return self.aplic.setWire(intid, level);
+    if (level) self.plic.raise(intid) else self.plic.lower(intid);
 }
 
 fn raise(ctx: *anyopaque, intid: u32) void {
-    plicOf(ctx).raise(intid);
+    setLine(ctx, intid, true);
 }
 
 fn raiseOn(ctx: *anyopaque, cpu: u32, intid: u32) void {
     _ = cpu;
-    plicOf(ctx).raise(intid);
+    setLine(ctx, intid, true);
 }
 
 fn lower(ctx: *anyopaque, intid: u32) void {
-    plicOf(ctx).lower(intid);
+    setLine(ctx, intid, false);
 }
 
 fn acting(ctx: *anyopaque, cpu: u32) void {
@@ -284,7 +326,7 @@ fn acting(ctx: *anyopaque, cpu: u32) void {
 /// The line into the hart, as the shared loop drives it.
 pub fn controller(self: *Machine) device.Controller {
     return .{
-        .ctx = &self.plic,
+        .ctx = self,
         .signalled = signalled,
         .raise = raise,
         .raiseOn = raiseOn,
@@ -334,7 +376,8 @@ fn restart(self: *Machine) void {
     const flash = self.layout.find(.flash).?.window.base;
     self.cpu.hart = .{ .bus = &self.bus, .pc = flash + self.layout.fsbl_offset, .ticks = self.clock.ticks() };
     self.clint = .{ .ticks = self.clock.ticks(), .harts = 1 };
-    self.plic = .{ .sources = self.layout.plic_sources, .contexts = 2 };
+    self.resetControllers();
+    self.wireHart();
     const sink = self.uart.sink;
     const watch = self.uart.watch;
     const said = self.uart.said;

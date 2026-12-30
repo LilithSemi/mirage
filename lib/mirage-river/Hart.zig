@@ -60,6 +60,8 @@ pub const status = struct {
 const supervisor_interrupts = bits(.{ .supervisor_software, .supervisor_timer, .supervisor_external });
 const machine_interrupts = bits(.{ .machine_software, .machine_timer, .machine_external });
 const software_mip = supervisor_interrupts;
+/// The bits of `mip` that `mvip` shows. The timer bit belongs to `stimecmp`.
+const mvip_mask = bits(.{ .supervisor_software, .supervisor_external });
 
 /// The lines the machine drives into the hart. The controller has a context for each privilege,
 /// so the supervisor external line is one of them: a guest in supervisor mode hears a device
@@ -142,6 +144,12 @@ scause: u64 = 0,
 stval: u64 = 0,
 stimecmp: u64 = std.math.maxInt(u64),
 satp: u64 = 0,
+/// Whether the hart has the Ssaia CSRs.
+ssaia: bool = false,
+/// The interrupt files behind `*ireg` and `*topei`. Without them those accesses trap.
+imsic: ?*device.Imsic = null,
+siselect: u8 = 0,
+miselect: u8 = 0,
 
 fn bits(comptime which: anytype) u64 {
     var all: u64 = 0;
@@ -259,6 +267,74 @@ pub fn interrupt(self: *const Hart) ?csr.Interrupt {
     return null;
 }
 
+const mtopi_order = [_]u6{ 11, 3, 7, 9, 1, 5 };
+const stopi_order = [_]u6{ 9, 1, 5 };
+
+/// `*topi`: the interrupt that comes first, with a priority of one. The priority arrays are zero,
+/// which leaves the fixed order.
+fn topi(pending: u64, order: []const u6) u64 {
+    for (order) |number| {
+        if (pending >> number & 1 != 0) return @as(u64, number) << 16 | 1;
+    }
+    return 0;
+}
+
+/// The major priority registers are the even ones from 0x30 to 0x3f, and they read zero.
+fn isPriority(isel: u8) bool {
+    return isel & 0xf0 == 0x30 and isel & 1 == 0;
+}
+
+fn interruptFile(self: *Hart, level: device.Imsic.Level) Trapped!*device.Imsic.File {
+    const imsic = self.imsic orelse return self.denied();
+    return imsic.file(level);
+}
+
+fn aiaRead(self: *Hart, which: u12) Trapped!u64 {
+    if (!self.ssaia) return self.denied();
+    const enabled = self.mipValue() & self.mie;
+    return switch (which) {
+        csr.number.siselect => self.siselect,
+        csr.number.miselect => self.miselect,
+        csr.number.sireg => try self.indirectRead(.supervisor, self.siselect),
+        csr.number.mireg => try self.indirectRead(.machine, self.miselect),
+        csr.number.stopei => (try self.interruptFile(.supervisor)).topei(),
+        csr.number.mtopei => (try self.interruptFile(.machine)).topei(),
+        csr.number.stopi => topi(enabled & self.mideleg & supervisor_interrupts, &stopi_order),
+        csr.number.mtopi => topi(enabled & ~self.mideleg, &mtopi_order),
+        csr.number.mvien => 0,
+        csr.number.mvip => self.mip & mvip_mask,
+        else => self.denied(),
+    };
+}
+
+fn indirectRead(self: *Hart, level: device.Imsic.Level, isel: u8) Trapped!u64 {
+    if (isPriority(isel)) return 0;
+    const file = try self.interruptFile(level);
+    return file.read(isel) orelse self.denied();
+}
+
+fn indirectWrite(self: *Hart, level: device.Imsic.Level, isel: u8, value: u64) Trapped!void {
+    if (isPriority(isel)) return;
+    const file = try self.interruptFile(level);
+    if (!file.write(isel, value)) return self.denied();
+}
+
+fn aiaWrite(self: *Hart, which: u12, value: u64) Trapped!void {
+    if (!self.ssaia) return self.denied();
+    switch (which) {
+        csr.number.siselect => self.siselect = @truncate(value),
+        csr.number.miselect => self.miselect = @truncate(value),
+        csr.number.sireg => try self.indirectWrite(.supervisor, self.siselect, value),
+        csr.number.mireg => try self.indirectWrite(.machine, self.miselect, value),
+        // The value written has no effect. The write claims.
+        csr.number.stopei => (try self.interruptFile(.supervisor)).claim(),
+        csr.number.mtopei => (try self.interruptFile(.machine)).claim(),
+        csr.number.mvien => {},
+        csr.number.mvip => self.mip = merge(self.mip, value, mvip_mask),
+        else => return self.denied(),
+    }
+}
+
 /// A float instruction or a float register is illegal while `FS` is clear.
 pub fn floatOn(self: *const Hart) bool {
     return self.mstatus & status.fs != 0;
@@ -336,6 +412,17 @@ pub fn csrRead(self: *Hart, which: u12) Trapped!u64 {
         else
             return self.denied(),
         csr.number.mvendorid, csr.number.marchid, csr.number.mimpid, csr.number.mhartid => 0,
+        csr.number.siselect,
+        csr.number.sireg,
+        csr.number.stopei,
+        csr.number.stopi,
+        csr.number.miselect,
+        csr.number.mireg,
+        csr.number.mtopei,
+        csr.number.mtopi,
+        csr.number.mvien,
+        csr.number.mvip,
+        => try self.aiaRead(which),
         else => self.denied(),
     };
 }
@@ -417,6 +504,15 @@ pub fn csrWrite(self: *Hart, which: u12, value: u64) Trapped!void {
         csr.number.minstret => self.instret = value,
         csr.number.mhpmcounter3...csr.number.mhpmcounter6 => self.hpm[which - csr.number.mhpmcounter3] = value,
         csr.number.mhpmevent3...csr.number.mhpmevent6 => self.hpm_event[which - csr.number.mhpmevent3] = value,
+        csr.number.siselect,
+        csr.number.sireg,
+        csr.number.stopei,
+        csr.number.miselect,
+        csr.number.mireg,
+        csr.number.mtopei,
+        csr.number.mvien,
+        csr.number.mvip,
+        => try self.aiaWrite(which, value),
         else => return self.denied(),
     }
 }
@@ -1405,4 +1501,61 @@ test "a counter enable register keeps a bit for every counter the board builds" 
     hart.mcounteren = csr.counteren_mask & ~(@as(u64, 1) << 3);
     try testing.expectError(error.Trapped, hart.csrRead(csr.number.hpmcounter3));
     _ = try hart.csrRead(csr.number.hpmcounter6);
+}
+
+test "the AIA registers need Ssaia, and the file registers need an IMSIC" {
+    var rig: Rig = .{};
+    rig.init();
+    const hart = &rig.hart;
+    try testing.expectError(error.Trapped, hart.csrRead(csr.number.siselect));
+    try testing.expectError(error.Trapped, hart.csrWrite(csr.number.siselect, 0x70));
+
+    hart.ssaia = true;
+    try hart.csrWrite(csr.number.siselect, 0x1_0070);
+    try testing.expectEqual(@as(u64, 0x70), try hart.csrRead(csr.number.siselect));
+    try testing.expectError(error.Trapped, hart.csrRead(csr.number.sireg));
+    try testing.expectError(error.Trapped, hart.csrRead(csr.number.stopei));
+    try hart.csrWrite(csr.number.siselect, 0x32);
+    try testing.expectEqual(@as(u64, 0), try hart.csrRead(csr.number.sireg));
+    try hart.csrWrite(csr.number.siselect, 0x31);
+    try testing.expectError(error.Trapped, hart.csrRead(csr.number.sireg));
+}
+
+test "the machine and supervisor selects reach their own file" {
+    var rig: Rig = .{};
+    rig.init();
+    const hart = &rig.hart;
+    var imsic: device.Imsic = .{};
+    hart.ssaia = true;
+    hart.imsic = &imsic;
+
+    try hart.csrWrite(csr.number.miselect, 0x70);
+    try hart.csrWrite(csr.number.mireg, 1);
+    try std.testing.expect(imsic.machine.delivery);
+    try std.testing.expect(!imsic.supervisor.delivery);
+
+    hart.privilege = .supervisor;
+    try testing.expectError(error.Trapped, hart.csrRead(csr.number.mireg));
+    try hart.csrWrite(csr.number.siselect, 0xc0);
+    try hart.csrWrite(csr.number.sireg, 1 << 5);
+    imsic.supervisor.receive(5);
+    try testing.expectEqual(@as(u64, 0x5_0005), try hart.csrRead(csr.number.stopei));
+    try hart.csrWrite(csr.number.stopei, 0);
+    try testing.expectEqual(@as(u64, 0), try hart.csrRead(csr.number.stopei));
+}
+
+test "topi names the interrupt that comes first at each level" {
+    var rig: Rig = .{};
+    rig.init();
+    const hart = &rig.hart;
+    hart.ssaia = true;
+    hart.mideleg = supervisor_interrupts;
+    hart.mie = supervisor_interrupts | machine_interrupts;
+    try testing.expectEqual(@as(u64, 0), try hart.csrRead(csr.number.stopi));
+
+    hart.mip = csr.bit(.supervisor_software);
+    hart.lines = csr.bit(.supervisor_external) | csr.bit(.machine_timer);
+    try testing.expectEqual(@as(u64, 9 << 16 | 1), try hart.csrRead(csr.number.stopi));
+    try testing.expectEqual(@as(u64, 7 << 16 | 1), try hart.csrRead(csr.number.mtopi));
+    try testing.expectEqual(@as(u64, 1 << 1), try hart.csrRead(csr.number.mvip));
 }

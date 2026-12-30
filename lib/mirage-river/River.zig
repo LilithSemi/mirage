@@ -37,6 +37,8 @@ clint: ?*device.Clint = null,
 /// The interrupt controller, which has a context for each privilege. Held here rather than
 /// reached through `setInterrupt`, because that carries one line and the board drives two.
 plic: ?*device.Plic = null,
+/// The interrupt files of a board with AIA, which has these in place of a controller.
+imsic: ?*device.Imsic = null,
 added: bool = false,
 /// Who runs compiled code, where somebody does. The interpreter takes the rest.
 engine: ?Engine = null,
@@ -110,6 +112,12 @@ fn poll(self: *River) void {
         var lines = self.hart.lines & ~external;
         if (plic.signalled(machine_context)) lines |= csr.bit(.machine_external);
         if (plic.signalled(supervisor_context)) lines |= csr.bit(.supervisor_external);
+        self.hart.lines = lines;
+    }
+    if (self.imsic) |imsic| {
+        var lines = self.hart.lines & ~external;
+        if (imsic.machine.line()) lines |= csr.bit(.machine_external);
+        if (imsic.supervisor.line()) lines |= csr.bit(.supervisor_external);
         self.hart.lines = lines;
     }
 }
@@ -511,4 +519,49 @@ test "a device reaches a supervisor guest through the controller's own context" 
     try testing.expectEqual(csr.interrupt(.supervisor_external), engine.hart.scause);
     try testing.expectEqual(Hart.Rig.base + 0x204, engine.hart.pc);
     try testing.expectEqual(Hart.Privilege.supervisor, engine.hart.privilege);
+}
+
+test "a wire reaches a supervisor guest through the APLIC and the IMSIC" {
+    var rig: Hart.Rig = .{};
+    rig.init();
+    var imsic: device.Imsic = .{};
+    var aplic: device.Aplic = .{ .sources = 8, .imsic = &imsic };
+    var window: device.Aplic.Window = .{ .aplic = &aplic, .domain = .supervisor };
+    var devices = [_]device.Device{ rig.devices[0], window.device(0xc00_4000) };
+    rig.bus.devices = &devices;
+
+    var engine: River = .{ .hart = rig.hart };
+    engine.hart.bus = &rig.bus;
+    engine.hart.ssaia = true;
+    engine.hart.imsic = &imsic;
+    engine.imsic = &imsic;
+    const hv = engine.backend();
+    _ = try hv.addVcpu();
+
+    // The supervisor claims in its handler: `csrrw a0, stopei, x0`, then `wfi`.
+    engine.hart.privilege = .supervisor;
+    engine.hart.mideleg = csr.bit(.supervisor_external);
+    engine.hart.mie = csr.bit(.supervisor_external);
+    engine.hart.mstatus = Hart.status.sie;
+    engine.hart.stvec = Hart.Rig.base + 0x200;
+    rig.bus.write(Hart.Rig.base, .word, 0x1050_0073);
+    rig.bus.write(Hart.Rig.base + 0x200, .word, 0x15c0_1573);
+    rig.bus.write(Hart.Rig.base + 0x204, .word, 0x1050_0073);
+    engine.hart.pc = Hart.Rig.base;
+
+    const at = 0xc00_4000;
+    const reg = device.Aplic.reg;
+    rig.bus.write(at + reg.domaincfg, .word, 0x100);
+    rig.bus.write(at + reg.sourcecfg(1), .word, device.Aplic.Mode.level_high);
+    rig.bus.write(at + reg.target(1), .word, 5);
+    rig.bus.write(at + reg.setienum, .word, 1);
+    try std.testing.expect(imsic.supervisor.write(device.Imsic.select.eie, 1 << 5));
+    try std.testing.expect(imsic.supervisor.write(device.Imsic.select.eidelivery, 1));
+    aplic.setWire(1, true);
+
+    _ = try hv.run(0);
+
+    try testing.expectEqual(csr.interrupt(.supervisor_external), engine.hart.scause);
+    try testing.expectEqual(@as(u64, 0x5_0005), engine.hart.get(10));
+    try testing.expectEqual(@as(u64, 0), imsic.supervisor.pending);
 }

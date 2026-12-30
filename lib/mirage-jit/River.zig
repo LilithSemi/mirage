@@ -793,3 +793,27 @@ test "a load from outside memory writes its register and ends the block" {
     try std.testing.expectEqual(@as(u32, 1), try twin.agree());
     try testing.expectEqual(@as(u64, 0x1234), twin.compiled.hart.x[1]);
 }
+
+test "the AIA registers agree between a block and the interpreter" {
+    const twin = try testing.allocator().create(Twin);
+    defer testing.allocator().destroy(twin);
+    twin.* = .{};
+    twin.init();
+    defer twin.jit.deinit();
+
+    var files: [2]device.Imsic = .{ .{}, .{} };
+    for ([_]*Hart{ &twin.interpreted.hart, &twin.compiled.hart }, &files) |hart, *imsic| {
+        imsic.supervisor.receive(5);
+        imsic.supervisor.enabled = 1 << 5;
+        hart.ssaia = true;
+        hart.imsic = imsic;
+    }
+    // `csrrwi siselect, 0x10` then `csrrwi x0, mvien, 0`, `csrrw a0, stopei, x0` and `csrr a1, stopei`.
+    for ([_]u32{ 0x1508_5073, 0x3080_5073, 0x15c0_1573, 0x15c0_25f3 }, 0..) |word, index| {
+        twin.put(river.Hart.Rig.base + 4 * index, word);
+    }
+    for (0..4) |_| _ = try twin.agree();
+    try testing.expectEqual(@as(u64, 0x5_0005), twin.compiled.hart.get(10));
+    try testing.expectEqual(@as(u64, 0), twin.compiled.hart.get(11));
+    try testing.expectEqual(files[0].supervisor.pending, files[1].supervisor.pending);
+}
