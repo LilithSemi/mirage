@@ -13,7 +13,7 @@ pub const Window = struct {
     base: u64,
     len: u64,
 
-    fn overlaps(self: Window, other: Window) bool {
+    pub fn overlaps(self: Window, other: Window) bool {
         return self.base < other.base + other.len and other.base < self.base + self.len;
     }
 };
@@ -83,12 +83,12 @@ const Node = struct {
     }
 };
 
-fn cell(value: []const u8, index: usize) ?u32 {
+pub fn cell(value: []const u8, index: usize) ?u32 {
     if (value.len < (index + 1) * 4) return null;
     return std.mem.readInt(u32, value[index * 4 ..][0..4], .big);
 }
 
-fn number(value: []const u8, at: usize, cells: u32) Error!u64 {
+pub fn number(value: []const u8, at: usize, cells: u32) error{BadTree}!u64 {
     if (cells < 1 or cells > 2) return error.BadTree;
     var result: u64 = 0;
     for (0..cells) |index| result = result << 32 | (cell(value, at + index) orelse return error.BadTree);

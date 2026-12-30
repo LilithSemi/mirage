@@ -8,6 +8,8 @@ pub const Register = registers.Register;
 
 /// A board as its device tree describes it.
 pub const Board = @import("mirage-riscv64/Board.zig");
+/// A machine whose harts are on a card, as its device tree describes it.
+pub const Tile = @import("mirage-riscv64/Tile.zig");
 
 pub const csr = @import("mirage-riscv64/csr.zig");
 
@@ -15,5 +17,6 @@ test {
     _ = registers;
     _ = Register;
     _ = Board;
+    _ = Tile;
     _ = csr;
 }
