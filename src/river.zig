@@ -110,9 +110,9 @@ fn stopped(machine: *const Machine, say: *std.Io.Writer) !void {
 /// left exactly as it was. The terminal goes raw so that a keystroke reaches the guest instead of
 /// the shell that started this, which also means the key that would have ended this program now
 /// belongs to the guest. Control and the right bracket is the way out, as it is in a telnet.
-const Console = struct {
+pub const Console = struct {
     /// Control and `]`, which ends the run and is never passed on.
-    const farewell: u8 = 0x1d;
+    pub const farewell: u8 = 0x1d;
 
     var saved: ?std.posix.termios = null;
 
@@ -121,7 +121,7 @@ const Console = struct {
     ///
     /// Asking for the terminal's settings is the test for whether there is one: a run under a
     /// pipe has none and the call fails, which is the answer without a second question.
-    fn take() bool {
+    pub fn take() bool {
         const was = std.posix.tcgetattr(std.posix.STDIN_FILENO) catch return false;
         saved = was;
         var raw = was;
@@ -141,14 +141,14 @@ const Console = struct {
         return true;
     }
 
-    fn give() void {
+    pub fn give() void {
         const was = saved orelse return;
         std.posix.tcsetattr(std.posix.STDIN_FILENO, .FLUSH, was) catch {};
         saved = null;
     }
 
     /// Whatever has been typed since the last look, which is nothing most of the time.
-    fn poll(into: []u8) []const u8 {
+    pub fn poll(into: []u8) []const u8 {
         const got = std.posix.read(std.posix.STDIN_FILENO, into) catch return into[0..0];
         return into[0..got];
     }

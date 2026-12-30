@@ -239,6 +239,10 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []cons
 
     const options = try Options.parseOrSay(args, say) orelse return;
     // A named machine runs on this program alone, so no hypervisor is opened for it.
+    if (std.mem.eql(u8, options.machine.name, "tt-bh-x280")) {
+        try say.writeAll("a tt-bh-x280 machine needs linux and its card driver\n");
+        return;
+    }
     if (options.machine.name.len > 0) return river_machine.run(gpa, io, out, say, options);
     if (try options.complain(say, arm64.fdt.cpusThatFit(ram_base))) return;
     if (options.anyOnPci()) {

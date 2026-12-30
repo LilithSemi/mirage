@@ -12,6 +12,7 @@ const fsmod = @import("mirage-fs");
 const jit = @import("mirage-jit");
 const Options = @import("Options.zig");
 const river_machine = @import("river.zig");
+const tt_machine = @import("tt.zig");
 const Trace = @import("Trace.zig");
 const Screendump = @import("Screendump.zig");
 const GuestMemory = @import("mirage-memory").GuestMemory;
@@ -402,6 +403,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, args: []cons
 
     const options = try Options.parseOrSay(args, say) orelse return;
     // A named machine runs on this program alone, so no hypervisor is opened for it.
+    if (std.mem.eql(u8, options.machine.name, "tt-bh-x280")) return tt_machine.run(gpa, io, out, say, options);
     if (options.machine.name.len > 0) return river_machine.run(gpa, io, out, say, options);
     if (try options.complain(say, arch.platform.cpusThatFit(ram_base))) return;
     if (options.pci and arch.platform.pci == null) {

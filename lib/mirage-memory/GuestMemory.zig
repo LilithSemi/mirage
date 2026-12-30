@@ -34,6 +34,9 @@ pub const Region = struct {
 };
 
 regions: []const Region,
+/// The last byte `write` stored. A caller whose memory is on a bus reads it back to know the
+/// write is there.
+written: ?*const u8 = null,
 
 const Found = struct {
     region: *const Region,
@@ -74,7 +77,10 @@ pub fn read(self: *const GuestMemory, gpa: u64, out: []u8) Error!void {
 pub fn write(self: *GuestMemory, gpa: u64, in: []const u8) Error!void {
     const found = try self.find(gpa, in.len);
     switch (found.region.backing) {
-        .shared => |bytes| @memcpy(bytes[found.offset..][0..in.len], in),
+        .shared => |bytes| {
+            @memcpy(bytes[found.offset..][0..in.len], in);
+            if (in.len > 0) self.written = &bytes[found.offset + in.len - 1];
+        },
         .private => return Error.PrivateMemory,
     }
 }

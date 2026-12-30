@@ -65,6 +65,11 @@ pub const usage =
     \\                        tree River writes with dtc
     \\                        spi-nor takes image=, fsbl= and firmware=, and sdhci takes image=, the raw card
     \\                        --disk <path> fills the card reader too, the same as sdhci,image=<path>
+    \\                        tt-bh-x280,dtb=<file>[,card=<n>][,arg=<n>]
+    \\                        the guest runs on the four harts of a Tenstorrent Blackhole tile,
+    \\                        with --firmware <file> as their machine mode firmware, loaded at
+    \\                        --firmware-at or the start of memory. --disk, --nat and --share are
+    \\                        virtio devices. card= picks the card, or else the first free one
     \\  --trace <path>        write what the devices did, one json line each
     \\  --stop-on <text>      stop once the guest has printed this
     \\  --share <name>=<dir>  offer that directory under that name, read only
@@ -271,7 +276,7 @@ fn backed(self: *const Options, which: Virtio) bool {
 }
 
 /// The machines this program runs. A name that is not one of these is a machine nobody builds.
-pub const known_machines = [_][]const u8{"river"};
+pub const known_machines = [_][]const u8{ "river", "tt-bh-x280" };
 
 /// The devices of a River board that take a file.
 pub fn boardDevice(name: []const u8) bool {
@@ -540,6 +545,29 @@ pub fn complain(self: Options, out: *std.Io.Writer, cpu_room: u64) !bool {
         };
     }
 
+    if (std.mem.eql(u8, self.machine.name, "tt-bh-x280")) {
+        if (self.machine.get("dtb") == null) {
+            try out.writeAll("tt-bh-x280 needs a device tree: --machine tt-bh-x280,dtb=<file>\n");
+            return true;
+        }
+        if (self.firmware == null) {
+            try out.writeAll("tt-bh-x280 needs the firmware of its harts: --firmware <file>\n");
+            return true;
+        }
+        if (self.machine.get("card")) |text| _ = std.fmt.parseInt(u8, text, 10) catch {
+            try out.writeAll("card= is the number of the card\n");
+            return true;
+        };
+        if (self.machine.get("arg")) |text| _ = std.fmt.parseInt(u64, text, 0) catch {
+            try out.writeAll("arg= is a number\n");
+            return true;
+        };
+        if (self.net != null or self.tap != null) {
+            try out.writeAll("tt-bh-x280 has the built in network only: --nat\n");
+            return true;
+        }
+    }
+
     for (self.devices[0..self.device_count]) |each| {
         var known = false;
         for (known_devices) |name| {
@@ -729,6 +757,24 @@ test "a river machine with no tree, or with a soc or a board, is refused" {
     const old = try parse(&.{ "--machine", "river,board=ulx3s" });
     try std.testing.expect(try old.complain(&more, 1));
     try std.testing.expect(std.mem.indexOf(u8, more.buffered(), "no soc or board") != null);
+}
+
+test "a tile machine needs a tree and firmware, and takes a card by number" {
+    var room: [512]u8 = undefined;
+    var said: std.Io.Writer = .fixed(&room);
+    const bare = try parse(&.{ "--machine", "tt-bh-x280", "--firmware", "/f.img" });
+    try std.testing.expect(try bare.complain(&said, 4));
+    try std.testing.expect(std.mem.indexOf(u8, said.buffered(), "needs a device tree") != null);
+
+    var more: std.Io.Writer = .fixed(&room);
+    const idle = try parse(&.{ "--machine", "tt-bh-x280,dtb=/a.dtb" });
+    try std.testing.expect(try idle.complain(&more, 4));
+    try std.testing.expect(std.mem.indexOf(u8, more.buffered(), "--firmware") != null);
+
+    var last: std.Io.Writer = .fixed(&room);
+    const picked = try parse(&.{ "--machine", "tt-bh-x280,dtb=/a.dtb,card=2", "--firmware", "/f.img" });
+    try std.testing.expect(!try picked.complain(&last, 4));
+    try std.testing.expectEqualStrings("2", picked.machine.get("card").?);
 }
 
 test "an option nobody has is named in what the caller is told" {

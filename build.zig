@@ -272,13 +272,14 @@ pub fn build(b: *std.Build) void {
 
     // A guest on the cores of a Tenstorrent card. The mailbox it shares with them comes from the
     // library that drives the card.
-    if (has_os) {
-        const tenstorrent = b.dependency("tenstorrent", .{ .target = target, .optimize = optimize });
-        _ = add.lib("mirage-tt", &.{
-            .{ .name = "mirage-backend", .module = backend },
-            .{ .name = "tenstorrent-mailbox", .module = tenstorrent.module("tenstorrent-mailbox") },
-        });
-    }
+    const tenstorrent: ?*std.Build.Dependency = if (has_os) b.dependency("tenstorrent", .{
+        .target = target,
+        .optimize = optimize,
+    }) else null;
+    const tt: ?*std.Build.Module = if (has_os) add.lib("mirage-tt", &.{
+        .{ .name = "mirage-backend", .module = backend },
+        .{ .name = "tenstorrent-mailbox", .module = tenstorrent.?.module("tenstorrent-mailbox") },
+    }) else null;
 
     // Whole machines, for a program that boots a guest on one without the runner.
     const machine_imports: []const std.Build.Module.Import = if (has_os) b.allocator.dupe(std.Build.Module.Import, &.{
@@ -288,6 +289,9 @@ pub fn build(b: *std.Build) void {
         .{ .name = "mirage-river", .module = river.? },
         .{ .name = "mirage-jit", .module = jit.? },
         .{ .name = "mirage-memory", .module = memory },
+        .{ .name = "mirage-tt", .module = tt.? },
+        .{ .name = "tenstorrent-mailbox", .module = tenstorrent.?.module("tenstorrent-mailbox") },
+        .{ .name = "dtree", .module = dtree },
     }) catch @panic("OOM") else &.{};
     const machines: ?*std.Build.Module = if (has_os) b.addModule("mirage-machine", .{
         .root_source_file = b.path("lib/mirage-machine.zig"),
@@ -319,6 +323,8 @@ pub fn build(b: *std.Build) void {
                     .{ .name = "mirage-jit", .module = jit.? },
                     .{ .name = "mirage-river", .module = river.? },
                     .{ .name = "mirage-machine", .module = machines.? },
+                    .{ .name = "tenstorrent", .module = tenstorrent.?.module("tenstorrent") },
+                    .{ .name = "tenstorrent-mailbox", .module = tenstorrent.?.module("tenstorrent-mailbox") },
                 },
             }),
         });
