@@ -10,6 +10,7 @@
 //! specification says so, so every read names its byte order.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const testing = @import("mirage-testing");
 const GuestMemory = @import("mirage-memory").GuestMemory;
 
@@ -53,6 +54,16 @@ fn address(base_address: u64, offset: u64) Error!u64 {
     return std.math.add(u64, base_address, offset) catch error.BadDescriptor;
 }
 
+/// Keep the ring accesses in order for a driver that runs while this end does.
+fn fence() void {
+    switch (builtin.cpu.arch) {
+        .x86_64 => asm volatile ("mfence" ::: .{ .memory = true }),
+        .aarch64 => asm volatile ("dmb osh" ::: .{ .memory = true }),
+        .riscv64 => asm volatile ("fence iorw, iorw" ::: .{ .memory = true }),
+        else => @compileError("no memory barrier for this architecture"),
+    }
+}
+
 fn readU16(memory: *const GuestMemory, at: u64) Error!u16 {
     var bytes: [2]u8 = undefined;
     try memory.read(at, &bytes);
@@ -90,6 +101,8 @@ pub fn next(self: *Queue, memory: *GuestMemory) Error!?u16 {
     if (self.size == 0) return error.BadDescriptor;
     const published = try readU16(memory, try address(self.available, 2));
     if (published == self.last_available) return null;
+    // The driver wrote the entry before the index that names it.
+    fence();
 
     const slot = self.last_available % self.size;
     const head = try readU16(memory, try address(self.available, 4 + @as(u64, slot) * 2));
@@ -154,6 +167,7 @@ pub fn complete(self: *Queue, memory: *GuestMemory, head: u16, written: u32) Err
     try writeU32(memory, try address(at, 4), written);
     // The counter moves last, because the driver reads it to decide the entry above
     // is there at all.
+    fence();
     try writeU16(memory, try address(self.used, 2), index +% 1);
 }
 const base = 0x4000_0000;
