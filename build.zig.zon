@@ -12,8 +12,8 @@
             .hash = "almanac-0.1.0-9SzmcJ8pBgC05r2UQazhuVhCuMRbSS_zhnYSEJmrcqG4",
         },
         .vulcan = .{
-            .url = "git+https://git.lilithsemi.com/LilithSemi/vulcan#0ef9c0f86b90054196a34335fecfc5ab5cc3b793",
-            .hash = "vulcan-0.0.0-d6EfZDhY5wBv4vtJURtcvNyoigJbsfhVmsVG8_VWY0MY",
+            .url = "git+https://git.lilithsemi.com/LilithSemi/vulcan#c977faefe23bfef333458482126ba17074c5ee91",
+            .hash = "vulcan-0.0.0-d6EfZLBn5wAA8ydEe_KKBPWlEtWGN9Wd6h732Je00eWh",
         },
         .tenstorrent = .{
             .url = "git+https://git.lilithsemi.com/LilithSemi/tenstorrent.zig.git#98f8e02441295d6061e609081324c7b533ceb000",
