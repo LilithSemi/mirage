@@ -40,7 +40,33 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, say: *std.Io
     if (options.disk orelse reader.get("image")) |path| {
         card = try Disk.openOrSay(io, path, Machine.card_unit, say) orelse return;
     }
-    const media: Media = .{ .image = loaded[0], .fsbl = loaded[1], .firmware = loaded[2], .card = if (card) |one| one.bytes else null };
+    var media: Media = .{ .image = loaded[0], .fsbl = loaded[1], .firmware = loaded[2], .card = if (card) |one| one.bytes else null };
+    const files = [_][]const u8{ "rom", "albion-rom", "albion-tree" };
+    var read: [files.len]?[]u8 = @splat(null);
+    defer for (read) |one| if (one) |bytes| gpa.free(bytes);
+    for (files, 0..) |key, index| {
+        const path = options.machine.get(key) orelse continue;
+        read[index] = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, file_limit) catch |err| {
+            try say.print("cannot read {s}: {t}\n", .{ path, err });
+            return;
+        };
+    }
+    media.rom = read[0];
+    if (read[1]) |rom| {
+        var seed: [32]u8 = undefined;
+        io.random(&seed);
+        media.albion = .{
+            .rom = rom,
+            .tree = read[2].?,
+            // The complaint above has already refused a text that is not a number.
+            .boot = std.fmt.parseInt(u64, options.machine.get("albion-boot").?, 0) catch unreachable,
+            .window = std.fmt.parseInt(u64, options.machine.get("albion-window").?, 0) catch unreachable,
+            .seed = seed,
+            .say = say,
+        };
+        try say.writeAll("albion: this enclave is emulated and protects nothing\n");
+        try say.flush();
+    }
 
     const machine = Machine.create(gpa, blob, media, out) catch |err| {
         try say.print("the board cannot be filled: {t}\n", .{err});

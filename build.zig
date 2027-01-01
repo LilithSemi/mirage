@@ -79,6 +79,13 @@ pub fn build(b: *std.Build) void {
         .{ .name = "dtree", .module = dtree },
         .{ .name = "mirage-device", .module = device },
     });
+    const albion = add.lib("mirage-albion", &.{.{ .name = "dtree", .module = dtree }});
+    if (has_os) {
+        add.albionCore(albion);
+        // The directory of one Albion build: the ROM, the signed firmware and the tree.
+        if (b.option([]const u8, "albion", "Albion build for the enclave tests")) |dir| add.albionEnclave(albion, dir);
+    }
+
     // One architecture, chosen by the target, exposed under the one name the backend and
     // the core name. The concrete modules stay available where a file names an arch.
     const arch = switch (target.result.cpu.arch) {
@@ -289,6 +296,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "mirage-river", .module = river.? },
         .{ .name = "mirage-jit", .module = jit.? },
         .{ .name = "mirage-memory", .module = memory },
+        .{ .name = "mirage-albion", .module = albion },
         .{ .name = "mirage-tt", .module = tt.? },
         .{ .name = "tenstorrent-mailbox", .module = tenstorrent.?.module("tenstorrent-mailbox") },
         .{ .name = "dtree", .module = dtree },
@@ -698,6 +706,76 @@ const Adder = struct {
     has_os: bool,
     test_step: *std.Build.Step,
     mirage_testing: *std.Build.Module,
+
+    /// Tests the enclave processor with a program built for it.
+    fn albionCore(self: *Adder, albion: *std.Build.Module) void {
+        const b = self.b;
+        const guest = b.addExecutable(.{
+            .name = "albion-core-guest",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("test/albion/guest.zig"),
+                .target = b.resolveTargetQuery(.{
+                    .cpu_arch = .riscv32,
+                    .os_tag = .freestanding,
+                    .cpu_model = .{ .explicit = &std.Target.riscv.cpu.generic_rv32 },
+                    .cpu_features_add = std.Target.riscv.featureSet(&.{ .m, .c, .zba, .zbb, .zicsr }),
+                }),
+                .optimize = .ReleaseFast,
+            }),
+        });
+        guest.setLinkerScript(b.path("test/albion/guest.ld"));
+        const flat = guest.addObjCopy(.{ .format = .binary });
+
+        const tests = b.addTest(.{
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("test/albion/core.zig"),
+                .target = self.target,
+                .optimize = self.optimize,
+                .imports = &.{.{ .name = "mirage-albion", .module = albion }},
+            }),
+        });
+        tests.root_module.addAnonymousImport("program", .{ .root_source_file = flat.getOutput() });
+        const run = b.addRunArtifact(tests);
+        run.skip_foreign_checks = true;
+        self.test_step.dependOn(&run.step);
+    }
+
+    /// Boots the real firmware on the emulated enclave.
+    fn albionEnclave(self: *Adder, albion: *std.Build.Module, dir: []const u8) void {
+        const b = self.b;
+        const tests = b.addTest(.{
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("test/albion/enclave.zig"),
+                .target = self.target,
+                .optimize = self.optimize,
+                .imports = &.{.{ .name = "mirage-albion", .module = albion }},
+            }),
+        });
+        const main = b.addExecutable(.{
+            .name = "albion-main",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("test/albion/main.zig"),
+                .target = b.resolveTargetQuery(.{ .cpu_arch = .riscv64, .os_tag = .freestanding }),
+                .optimize = .ReleaseSmall,
+                .code_model = .medany,
+            }),
+        });
+        main.setLinkerScript(b.path("test/albion/main.ld"));
+        const sign = std.Build.Step.Run.create(b, "sign the main firmware");
+        sign.addFileArg(.{ .cwd_relative = b.pathJoin(&.{ dir, "albion-sign" }) });
+        sign.addArgs(&.{ "sign-host", "--dev", "1" });
+        sign.addArtifactArg(main);
+        tests.root_module.addAnonymousImport("main.img", .{ .root_source_file = sign.addOutputFileArg("main.img") });
+
+        inline for (.{ "albion.dtb", "albion-rom.elf", "albion-fw.img" }) |name| {
+            tests.root_module.addAnonymousImport(name, .{
+                .root_source_file = .{ .cwd_relative = b.pathJoin(&.{ dir, name }) },
+            });
+        }
+        const run = b.addRunArtifact(tests);
+        run.skip_foreign_checks = true;
+        self.test_step.dependOn(&run.step);
+    }
 
     fn lib(self: *Adder, name: []const u8, imports: []const std.Build.Module.Import) *std.Build.Module {
         const b = self.b;

@@ -14,6 +14,8 @@ const Bus = device.Bus;
 
 const Machine = @This();
 
+pub const Albion = @import("River/Albion.zig");
+
 /// What the board is given. A flash file that is missing leaves that part of the flash erased, and
 /// no card leaves the slot empty.
 pub const Media = struct {
@@ -26,6 +28,10 @@ pub const Media = struct {
     /// The raw card in the reader. A card of a whole number of `card_unit` is used where it is, so
     /// it holds what the guest writes. A shorter one is copied and padded with zeros.
     card: ?[]u8 = null,
+    /// Goes in the mask ROM, and the hart then starts there. With none it starts at `river-fsbl`.
+    rom: ?[]const u8 = null,
+    /// The Albion enclave beside the hart.
+    albion: ?Albion.Config = null,
 };
 
 pub const Error = error{
@@ -35,8 +41,11 @@ pub const Error = error{
     FsblOverlapsFirmware,
     NoFirmwarePartition,
     NoCardReader,
+    NoMaskRom,
+    RomTooLong,
+    AlbionOverlaps,
     OutOfMemory,
-} || Board.Error;
+} || Board.Error || Albion.Enclave.Error;
 
 /// What the device tree says this board is.
 layout: Board,
@@ -67,10 +76,13 @@ flash_port: device.FlashPort,
 restarts: u32,
 spd_bytes: [Board.spd_info_len]u8,
 spd_info: device.Store,
-devices: [Board.max_entries + 1]Bus.Device,
+devices: [Board.max_entries + 3]Bus.Device,
 bus: Bus,
 cpu: river.River,
 clock: river.Clock,
+/// Where the hart starts after a reset.
+reset_vector: u64,
+albion: ?*Albion,
 regions: [1]GuestMemory.Region,
 memory: GuestMemory,
 services: [2]device.Service,
@@ -91,6 +103,10 @@ pub fn create(gpa: std.mem.Allocator, blob: []const u8, media: Media, sink: *std
     const sdhci_entry = layout.find(.sdhci);
     if (media.card != null and sdhci_entry == null) return error.NoCardReader;
     try fitFlash(media, &layout);
+    if (media.rom) |bytes| {
+        const mask = layout.find(.maskrom) orelse return error.NoMaskRom;
+        if (bytes.len > mask.window.len) return error.RomTooLong;
+    }
 
     const self = try gpa.create(Machine);
     errdefer gpa.destroy(self);
@@ -105,6 +121,7 @@ pub fn create(gpa: std.mem.Allocator, blob: []const u8, media: Media, sink: *std
     const rom_bytes = try gpa.alloc(u8, if (layout.find(.maskrom)) |one| one.window.len else 0);
     errdefer gpa.free(rom_bytes);
     @memset(rom_bytes, 0);
+    if (media.rom) |bytes| @memcpy(rom_bytes[0..bytes.len], bytes);
     const sram_bytes = try gpa.alloc(u8, if (layout.find(.sram)) |one| one.window.len else 0);
     errdefer gpa.free(sram_bytes);
     @memset(sram_bytes, 0);
@@ -150,9 +167,11 @@ pub fn create(gpa: std.mem.Allocator, blob: []const u8, media: Media, sink: *std
     self.spd_info = .{ .bytes = &self.spd_bytes, .writable = false };
     self.sdio = .{ .blocks = card_bytes.len / card_block, .image = card_bytes, .memory = &self.memory };
 
+    self.reset_vector = if (media.rom != null) layout.find(.maskrom).?.window.base else flash_window.base + layout.fsbl_offset;
+
     // The order matters: the clock reads the hart, the clint reads the clock, and the hart reads the
     // time from the same clock.
-    self.cpu = .{ .hart = .{ .bus = &self.bus, .pc = flash_window.base + layout.fsbl_offset } };
+    self.cpu = .{ .hart = .{ .bus = &self.bus, .pc = self.reset_vector } };
     self.clock = .{ .hart = &self.cpu.hart };
     const ticks = self.clock.ticks();
     self.cpu.hart.ticks = ticks;
@@ -207,6 +226,22 @@ pub fn create(gpa: std.mem.Allocator, blob: []const u8, media: Media, sink: *std
     }
     self.devices[count] = self.ram_store.device(layout.ram.base);
     count += 1;
+
+    self.albion = null;
+    errdefer if (self.albion) |enclave| enclave.destroy();
+    if (media.albion) |config| {
+        const enclave = try Albion.create(gpa, config, layout.ram.base, ram);
+        self.albion = enclave;
+        for ([_]Bus.Device{ enclave.bootPort(), enclave.window() }) |port| {
+            for (self.devices[0..count]) |other| {
+                if (port.base < other.base +| other.len and other.base < port.base +| port.len) {
+                    return error.AlbionOverlaps;
+                }
+            }
+            self.devices[count] = port;
+            count += 1;
+        }
+    }
     self.bus = .{ .devices = self.devices[0..count] };
 
     self.regions = .{.{ .gpa = layout.ram.base, .len = ram.len, .backing = .{ .shared = ram } }};
@@ -262,6 +297,7 @@ pub fn interpret(self: *Machine) void {
 
 pub fn destroy(self: *Machine) void {
     self.jit.deinit();
+    if (self.albion) |enclave| enclave.destroy();
     const gpa = self.gpa;
     gpa.free(self.ram);
     gpa.free(self.flash_bytes);
@@ -365,19 +401,41 @@ const Gate = struct {
     fn step(ctx: *anyopaque) bool {
         const self: *Gate = @ptrCast(@alignCast(ctx));
         if (self.machine.reset.asked) return false;
-        const next = self.next orelse return true;
-        return next.step(next.ctx);
+        if (self.next) |next| if (!next.step(next.ctx)) return false;
+        return self.machine.turnEnclave(self.next);
     }
 };
+
+/// Give the enclave its turn. While it holds the hart, only the enclave runs. Returns false to
+/// end the run.
+fn turnEnclave(self: *Machine, host: ?core.Launch.Host) bool {
+    const albion = self.albion orelse return true;
+    _ = albion.enclave.run(self.cpu.quantum);
+    if (!albion.enclave.boot.hold) return true;
+    while (albion.enclave.boot.hold) {
+        // A held hart sends nothing, so an enclave that waits for it waits always.
+        if (!albion.enclave.run(self.cpu.quantum)) {
+            albion.say.writeAll("albion: holds the hart and waits for it\n") catch {};
+            return false;
+        }
+        if (host) |next| if (!next.step(next.ctx)) return false;
+    }
+    self.resetHart();
+    return true;
+}
+
+fn resetHart(self: *Machine) void {
+    self.cpu.hart = .{ .bus = &self.bus, .pc = self.reset_vector, .ticks = self.clock.ticks() };
+    self.wireHart();
+}
 
 /// Put the hart and the devices back as they are after a reset. Memory and the card keep what
 /// they hold, as on the board.
 fn restart(self: *Machine) void {
-    const flash = self.layout.find(.flash).?.window.base;
-    self.cpu.hart = .{ .bus = &self.bus, .pc = flash + self.layout.fsbl_offset, .ticks = self.clock.ticks() };
+    if (self.albion) |albion| albion.enclave.reset();
     self.clint = .{ .ticks = self.clock.ticks(), .harts = 1 };
     self.resetControllers();
-    self.wireHart();
+    self.resetHart();
     const sink = self.uart.sink;
     const watch = self.uart.watch;
     const said = self.uart.said;
@@ -875,4 +933,113 @@ test "weir boots the same with compiled blocks as with the interpreter alone" {
         machines[1].jit.compiled,                machines[1].jit.ran,
         machines[1].cpu.hart.instret,
     });
+}
+
+const dtree = @import("dtree");
+
+const albion_boot = 0x6000_0000;
+const albion_window = 0x6001_0000;
+
+/// Waits some turns, then holds the hart and lets it go.
+const enclave_program = [_]u32{
+    0x0000_4637, // lui a2, 4
+    0xfff6_0613, // addi a2, a2, -1
+    0xfe06_1ee3, // bnez a2, -4
+    0x4000_3537, // lui a0, 0x40003
+    0x00a0_0593, // li a1, 0xA
+    0x00b5_2423, // sw a1, 8(a0)
+    0x0050_0593, // li a1, 5
+    0x00b5_2423, // sw a1, 8(a0)
+    wfi_word,
+    jump_back,
+};
+
+/// `enclave_program` as the ELF of a mask ROM.
+fn enclaveRom() [84 + 4 * enclave_program.len]u8 {
+    var elf: [84 + 4 * enclave_program.len]u8 = @splat(0);
+    @memcpy(elf[0..6], "\x7fELF\x01\x01");
+    std.mem.writeInt(u32, elf[28..32], 52, .little);
+    std.mem.writeInt(u16, elf[42..44], 32, .little);
+    std.mem.writeInt(u16, elf[44..46], 1, .little);
+    for ([_]u32{ 1, 84, 0x2000_0000, 0x2000_0000, 4 * enclave_program.len }, 0..) |value, i| {
+        std.mem.writeInt(u32, elf[52 + 4 * i ..][0..4], value, .little);
+    }
+    for (enclave_program, 0..) |word, i| std.mem.writeInt(u32, elf[84 + 4 * i ..][0..4], word, .little);
+    return elf;
+}
+
+fn enclaveTree() ![]u8 {
+    var tree = dtree.Builder.init(testing.allocator);
+    defer tree.deinit();
+    try tree.beginNode("");
+    try tree.beginNode("soc");
+    inline for (.{
+        .{ "maskrom", "harbor,maskrom", 0x2000_0000, 0x100 },
+        .{ "tcm", "lilithsemi,tcm", 0x8000_0000, 0x100 },
+        .{ "id", "lilithsemi,albion-id", 0x4000_0000, 0x10 },
+        .{ "root", "lilithsemi,albion-root", 0x4000_2000, 0x80 },
+        .{ "boot", "lilithsemi,albion-boot-control", 0x4000_3000, 0x100 },
+        .{ "mailbox", "lilithsemi,albion-mailbox", 0x4001_0000, 0x8000 },
+    }) |node| {
+        try tree.beginNode(node[0]);
+        try tree.propString("compatible", node[1]);
+        try tree.propCells("reg", &.{ node[2], node[3] });
+        if (std.mem.eql(u8, node[0], "id")) {
+            try tree.propString("lilithsemi,core", "ap1-s");
+            try tree.propCells("lilithsemi,id", &.{ 0, 0x10300, 0, 0 });
+        }
+        if (std.mem.eql(u8, node[0], "root")) {
+            try tree.propString("lilithsemi,source", "build");
+            try tree.propU32("lilithsemi,floor", 0);
+        }
+        if (std.mem.eql(u8, node[0], "boot")) {
+            try tree.propU32("lilithsemi,masters", 5);
+            try tree.propString("lilithsemi,mode", "dev");
+        }
+        if (std.mem.eql(u8, node[0], "mailbox")) try tree.propU32("lilithsemi,channels", 2);
+        try tree.endNode();
+    }
+    try tree.endNode();
+    try tree.endNode();
+    return tree.finish();
+}
+
+test "a machine with a boot rom starts its hart there" {
+    var sink: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer sink.deinit();
+    const machine = try testMachine(.{}, .{ .rom = &.{ 0x6f, 0, 0, 0 } }, &sink.writer);
+    defer machine.destroy();
+
+    try testing.expectEqual(@as(u64, 0x1_0000), machine.cpu.hart.pc);
+    try testing.expectEqual(@as(u64, 0x6f), machine.bus.read(0x1_0000, .word));
+}
+
+test "the enclave answers the hart, and holds it and restarts it" {
+    var sink: std.Io.Writer.Allocating = .init(testing.allocator);
+    var said: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer sink.deinit();
+    defer said.deinit();
+    const tree = try enclaveTree();
+    defer testing.allocator.free(tree);
+    const elf = enclaveRom();
+    // Prints one letter at each start, then stays.
+    const words = [_]u32{ lui(5, @intCast(uart_window.base >> 12)), addi(6, 0, 'r'), sb(6, 5), 0x0000_006f };
+    var rom: [4 * words.len]u8 = undefined;
+    for (words, 0..) |word, i| std.mem.writeInt(u32, rom[4 * i ..][0..4], word, .little);
+
+    const machine = try testMachine(.{}, .{ .rom = &rom, .albion = .{
+        .rom = &elf,
+        .tree = tree,
+        .boot = albion_boot,
+        .window = albion_window,
+        .seed = @splat(1),
+        .say = &said.writer,
+    } }, &sink.writer);
+    defer machine.destroy();
+
+    try testing.expectEqual(@as(u64, 0x314D_4241), machine.bus.read(albion_window, .word));
+    try testing.expectEqual(@as(u64, 4), machine.bus.read(albion_boot + 8, .word));
+
+    try testing.expectError(error.ExitsExhausted, machine.go(200_000, null));
+    try testing.expectEqualSlices(u8, "rr", sink.written());
 }

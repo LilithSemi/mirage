@@ -64,6 +64,9 @@ pub const usage =
     \\                        the board is what the device tree says it is. compile the
     \\                        tree River writes with dtc
     \\                        spi-nor takes image=, fsbl= and firmware=, and sdhci takes image=, the raw card
+    \\                        rom=<file> is a raw mask ROM, and the hart starts there
+    \\                        albion-rom=<elf>,albion-tree=<dtb>,albion-boot=<addr>,albion-window=<addr>
+    \\                        put an Albion enclave beside the hart. An emulated one protects nothing
     \\                        --disk <path> fills the card reader too, the same as sdhci,image=<path>
     \\                        tt-bh-x280,dtb=<file>[,card=<n>][,arg=<n>]
     \\                        the guest runs on the four harts of a Tenstorrent Blackhole tile,
@@ -274,6 +277,9 @@ fn backed(self: *const Options, which: Virtio) bool {
         .gpu => true,
     };
 }
+
+/// The settings of a river machine that add the enclave. The last two are addresses.
+pub const albion_settings = [_][]const u8{ "albion-rom", "albion-tree", "albion-boot", "albion-window" };
 
 /// The machines this program runs. A name that is not one of these is a machine nobody builds.
 pub const known_machines = [_][]const u8{ "river", "tt-bh-x280" };
@@ -535,6 +541,21 @@ pub fn complain(self: Options, out: *std.Io.Writer, cpu_room: u64) !bool {
             try out.writeAll("river needs a device tree: --machine river,dtb=<file>\n");
             return true;
         }
+        var given: usize = 0;
+        for (albion_settings) |key| {
+            if (self.machine.get(key) != null) given += 1;
+        }
+        if (given != 0 and given != albion_settings.len) {
+            try out.writeAll("albion needs all of albion-rom=, albion-tree=, albion-boot= and albion-window=\n");
+            return true;
+        }
+        for (albion_settings[2..]) |key| {
+            const text = self.machine.get(key) orelse continue;
+            _ = std.fmt.parseInt(u64, text, 0) catch {
+                try out.print("{s}= is an address\n", .{key});
+                return true;
+            };
+        }
         // On this machine the card is the disk, so both options name the same file. Two different
         // files is a caller who means one of them.
         if (self.disk) |disk| if (self.asked("sdhci")) |reader| if (reader.get("image")) |image| {
@@ -757,6 +778,22 @@ test "a river machine with no tree, or with a soc or a board, is refused" {
     const old = try parse(&.{ "--machine", "river,board=ulx3s" });
     try std.testing.expect(try old.complain(&more, 1));
     try std.testing.expect(std.mem.indexOf(u8, more.buffered(), "no soc or board") != null);
+}
+
+test "a river enclave takes all four of its settings, with addresses that are numbers" {
+    var room: [512]u8 = undefined;
+    var said: std.Io.Writer = .fixed(&room);
+    const all = try parse(&.{ "--machine", "river,dtb=/t,albion-rom=/r,albion-tree=/a,albion-boot=0x60000000,albion-window=0x60010000" });
+    try std.testing.expect(!try all.complain(&said, 1));
+
+    const some = try parse(&.{ "--machine", "river,dtb=/t,albion-rom=/r" });
+    try std.testing.expect(try some.complain(&said, 1));
+    try std.testing.expect(std.mem.indexOf(u8, said.buffered(), "albion-window=") != null);
+
+    var more: std.Io.Writer = .fixed(&room);
+    const words = try parse(&.{ "--machine", "river,dtb=/t,albion-rom=/r,albion-tree=/a,albion-boot=here,albion-window=0x60010000" });
+    try std.testing.expect(try words.complain(&more, 1));
+    try std.testing.expect(std.mem.indexOf(u8, more.buffered(), "is an address") != null);
 }
 
 test "a tile machine needs a tree and firmware, and takes a card by number" {
